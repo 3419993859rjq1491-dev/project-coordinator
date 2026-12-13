@@ -1,0 +1,20 @@
+# Coordinator sessions, trial repositories and machine-specific MCP settings
+/.coordinator/
+/.codex/
+/dist/
+
+# Dependencies, test output and local tooling
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+coverage/
+playwright-report/
+test-results/
+*.sqlite3*
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

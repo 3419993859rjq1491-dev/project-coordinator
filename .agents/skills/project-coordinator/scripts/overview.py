@@ -1,0 +1,372 @@
+"""Local project panel with isolated, temporary Codex Q&A."""
+
+import argparse
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import parse_qs
+from uuid import UUID
+
+import inbox
+import progress
+import records
+import recovery
+import team
+import wake
+import workspaces
+from chat import Chat, ChatError, validate
+from threads import PROJECT, read_conversation, read_threads
+
+PAGE = Path(__file__).resolve().parents[1] / "assets" / "overview.html"
+
+
+def snapshot(root, selected=None, *, include_catalog=False):
+    selected = selected or root
+    historical = selected != root
+    context, version = records.read(selected)
+    if historical and not version:
+        raise LookupError
+    notes = context.get("threads", {})
+    pending = {}
+    requests = [] if historical else inbox.list_items(root, include_claimant=True)
+    for request in requests:
+        if request["state"] in ("queued", "received", "blocked"):
+            tid = request["threadId"]
+            pending[tid] = pending.get(tid, 0) + 1
+    offline = False
+    try:
+        threads = read_threads(selected)
+    except Exception:
+        if not historical:
+            raise
+        threads, offline = [], True
+    git = workspaces.views(selected)
+    board = team.views(selected)
+    # Compute before applying per-turn display labels (e.g. accepted).
+    followups = [] if historical else recovery.plan(root, threads, requests, board, git)
+    for task in threads:
+        task["pending"] = pending.get(task["id"], 0)
+        note = notes.get(task["id"], {})
+        for key in ("title", "brief", "owner"):
+            if note.get(key):
+                task[key] = note[key]
+        if historical:
+            task["canReply"] = False
+        # A follow-up invalidates the decision and summary from the previous turn.
+        if (note.get("updated") == task["updated"]
+                and note.get("turn", task["lastTurnId"]) == task["lastTurnId"]):
+            task["summary"] = note.get("summary", "")
+            if task["status"] == "done" and note.get("state") in {"review", "waiting", "accepted"}:
+                task["status"] = note["state"]
+    if historical:
+        live = {t["id"] for t in threads}
+        for tid, note in notes.items():
+            if tid in live or not isinstance(note, dict):
+                continue
+            try:
+                if str(UUID(tid)) != tid:
+                    continue
+            except ValueError:
+                continue
+            threads.append({"id": tid, "parent": selected, "path": "", "savedOnly": True,
+                            "title": note.get("title") or "历史子任务", "status": "unknown",
+                            "brief": note.get("brief", ""), "summary": note.get("summary", ""),
+                            "updated": note.get("updated", 0), "canReply": False,
+                            "lastTurnId": None, "messages": []})
+    for task in threads:
+        if task["id"] in git:
+            task["git"] = git[task["id"]]
+    return {"root": selected, "active": root, "historical": historical, "version": version,
+            "offline": offline, "projects": records.catalog(root) if include_catalog else [],
+            "name": context.get("name", ""),
+            "previous": context.get("previous", ""), "suggestions": context.get("suggestions", []),
+            "threads": threads, "team": board, "synced": int(time.time()),
+            "progress": None if historical else progress.latest(root),
+            "recovery": followups, "probe": None if historical else wake.probe(root),
+            "focus": context.get("focus", ""), "notes": context.get("notes", []),
+            "files": context.get("files", [])}
+
+
+class Panel:
+    """One coordinator's views, shared by the browser and native MCP adapters."""
+
+    def __init__(self, root):
+        self.root = root
+        self.lock = threading.RLock()
+        self.cache = {}
+        self.active_ids = set()
+        self.current = {}
+        self.chats = {}
+
+    def cleanup(self, closing=False):
+        with self.lock:
+            for tid, chat in list(self.chats.items()):
+                if closing or (not chat.busy and time.monotonic() - chat.last > 1800):
+                    self.chats.pop(tid).close()
+
+    def chat_view(self, tid):
+        items = inbox.list_items(self.root, tid)
+        if any(item["state"] == "queued" for item in items):
+            notifications = wake.views(self.root, tid)
+            for item in items:
+                if item["id"] in notifications:
+                    item["notification"] = notifications[item["id"]]
+        return {**(self.chats.get(tid) or Chat()).view(), "requests": items}
+
+    def dispatch(self, path, payload=None, *, writing=False, bound=False):
+        """Only panel operations are accepted. Neither transport supplies a file path."""
+        try:
+            route, _, query = path.partition("?")
+            kind, _, tid = route.partition("/")
+            if kind in ("probe", "wake") and not bound:
+                return 403, {"error": "仅支持已绑定主对话的原生侧栏。"}
+            if kind in ("request", "cancel", "thread", "chat", "wake"):
+                if str(UUID(tid)) != tid or tid == self.root:
+                    raise ValueError
+            elif route not in ("record", "data", "probe"):
+                return 404, {"error": "未找到面板操作。"}
+            with self.lock:
+                if writing:
+                    if query or not isinstance(payload, dict):
+                        raise ValueError
+                    return self.write(kind, tid, payload)
+                # Python 3.10 treats an empty query as an invalid field in strict mode.
+                args = parse_qs(query, strict_parsing=True, max_num_fields=2) if query else {}
+                project = args.get("project", [self.root])[0]
+                cursor = args.get("cursor", [None])[0]
+                return self.read(kind, tid, project, cursor)
+        except (inbox.Conflict, records.Conflict, ChatError) as exc:
+            return 409, {"error": str(exc)}
+        except (ValueError, RecursionError):
+            return 400, {"error": "请检查资料、轮次和输入长度。"}
+        except LookupError:
+            return 404, {"error": "没有找到该项目或子任务。"}
+        except Exception:
+            return 503, {"error": "无法确认操作结果，请刷新后核对。"}
+
+    def write(self, kind, tid, payload):
+        if kind == "probe":
+            if set(payload) != {"id"}:
+                raise ValueError
+            test = wake.start_probe(self.root, payload["id"])
+            self.cache = {}
+            return 201, test
+        if kind == "wake":
+            if set(payload) != {"requestId", "attempt", "state"}:
+                raise ValueError
+            key = self.root, tid, payload["requestId"], payload["attempt"]
+            if payload["state"] == "sending":
+                task = next((t for t in read_threads(self.root) if t["id"] == tid), None)
+                if not task:
+                    raise LookupError
+                item = next((i for i in inbox.list_items(self.root, tid)
+                             if i["id"] == payload["requestId"]), None)
+                if not item or item["turnId"] != task["lastTurnId"] or task["status"] == "paused":
+                    raise inbox.Conflict("原任务已变化或暂停，请先在主对话核查。")
+                return 200, wake.begin(*key)
+            return 200, wake.finish(*key, payload["state"])
+        if kind == "record":
+            version = records.change(self.root, payload, read_threads)
+            self.cache = {}
+            return 200, {"version": version}
+        if kind == "cancel":
+            inbox.cancel(self.root, tid, payload.get("requestId"))
+            self.cache = {}
+            return 200, self.chat_view(tid)
+        if kind not in ("request", "chat"):
+            return 405, {"error": "该操作只支持读取。"}
+        turn, text, request_id = validate(payload)
+        task = next((t for t in read_threads(self.root) if t["id"] == tid), None)
+        if not task:
+            raise LookupError
+        if task["lastTurnId"] != turn:
+            return 409, {"error": "原任务状态已变化。请刷新后重试。"}
+        self.active_ids.add(tid)
+        if kind == "request":
+            inbox.submit(self.root, tid, turn, text, request_id)
+            self.cache = {}
+        else:
+            chat = self.chats.setdefault(tid, Chat())
+            chat.submit(self.root, tid, turn, text, request_id)
+        return 202, self.chat_view(tid)
+
+    def read(self, kind, tid, project, cursor):
+        if project != self.root and (kind == "chat" or not records.read(project)[1]):
+            raise LookupError
+        if kind == "chat":
+            if tid not in self.active_ids:
+                raise LookupError
+            return 200, self.chat_view(tid)
+        if kind == "thread":
+            key = (project, tid, cursor)
+            if self.current.get("key") != key or time.monotonic()-self.current["at"] >= 3:
+                conversation = read_conversation(project, tid, cursor)
+                self.current = {"key": key, "at": time.monotonic(), "result": conversation}
+            return 200, self.current["result"]
+        if kind != "data":
+            return 405, {"error": "该操作需要提交数据。"}
+        if self.cache.get("root") != project or time.time()-self.cache.get("synced", 0) >= 3:
+            self.cache = snapshot(self.root, project, include_catalog=True)
+            if project == self.root:
+                self.active_ids = {t["id"] for t in self.cache["threads"]}
+        return 200, self.cache
+
+
+def serve(root, state):
+    route = "/" + secrets.token_urlsafe(24) + "/"
+    panel = Panel(root)
+    last_request = time.monotonic()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def json_response(self, status, data):
+            self.respond(json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json", status)
+
+        def request_path(self):
+            if self.headers.get("Host") == host and self.path.startswith(route):
+                return self.path[len(route):]
+
+        def do_POST(self):
+            nonlocal last_request
+            path = self.request_path()
+            if not path:
+                return self.send_error(404)
+            if (self.headers.get("Origin") != "http://" + host
+                    or self.headers.get_content_type() != "application/json"
+                    or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+                return self.json_response(403, {"error": "请通过当前项目概览发送。"})
+            try:
+                size = int(self.headers.get("Content-Length", 0))
+                if not 0 < size <= (1048576 if path == "record" else 65536):
+                    raise ValueError
+                payload = json.loads(self.rfile.read(size))
+            except (ValueError, RecursionError):
+                return self.json_response(400, {"error": "请检查资料格式和长度。"})
+            last_request = time.monotonic()
+            self.json_response(*panel.dispatch(path, payload, writing=True))
+
+        def do_GET(self):
+            nonlocal last_request
+            path = self.request_path()
+            if path is None:
+                return self.send_error(404)
+            last_request = time.monotonic()
+            if not path:
+                return self.respond(PAGE.read_bytes(), "text/html")
+            if path == "ping":
+                return self.json_response(200, {})
+            self.json_response(*panel.dispatch(path))
+
+        def respond(self, body, content_type, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type+"; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; "
+                             "script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+    class Server(ThreadingHTTPServer):
+        def handle_error(self, request, address):
+            pass  # Browser closed while refreshing.
+
+    with Server(("127.0.0.1", 0), Handler) as server:
+        server.timeout = 2
+        host = f"127.0.0.1:{server.server_port}"
+        record = json.dumps([server.server_port, route])
+        state.write_text(record, encoding="ascii")
+        try:
+            while time.monotonic()-last_request < 1800:
+                server.handle_request()
+                panel.cleanup()
+        finally:
+            panel.cleanup(closing=True)
+            if state.exists() and state.read_text(encoding="ascii") == record:
+                state.unlink()
+
+
+def running_url(state):
+    try:
+        port, route = json.loads(state.read_text(encoding="ascii"))
+        conn = HTTPConnection("127.0.0.1", int(port), timeout=1)
+        try:
+            conn.request("GET", route+"ping")
+            if conn.getresponse().status == 200:
+                return f"http://127.0.0.1:{port}{route}"
+        finally:
+            conn.close()
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def launch(state):
+    url = running_url(state)
+    if url:
+        return url
+    child = subprocess.Popen(
+        [sys.executable, "-B", str(Path(__file__).resolve()), "--serve"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd=PROJECT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        start_new_session=os.name != "nt",
+    )
+    for _ in range(50):
+        time.sleep(.1)
+        url = running_url(state)
+        if url:
+            return url
+        if child.poll() is not None:
+            break
+    raise RuntimeError("无法启动本机概览")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--list", action="store_true", help="列出当前主对话的子任务，不启动面板")
+    parser.add_argument("--projects", action="store_true", help="列出本工作区的其他主对话记录")
+    parser.add_argument("--project", type=UUID, help="与 --list 配合只读查看指定历史记录")
+    parser.add_argument("--thread", type=UUID, help="在右侧直接打开指定子对话")
+    args = parser.parse_args()
+    root = str(UUID(os.environ["CODEX_THREAD_ID"]))
+    if args.projects:
+        print(json.dumps(records.catalog(root), ensure_ascii=False))
+        sys.exit()
+    if args.project and not args.list:
+        parser.error("--project 仅用于 --list")
+    if args.list:
+        try:
+            data = snapshot(root, str(args.project) if args.project else root)
+        except LookupError:
+            parser.error("没有这条项目记录")
+        for task in data["threads"]:
+            del task["messages"]
+        data.pop("projects")
+        print(json.dumps(data, ensure_ascii=False))
+        sys.exit()
+    version = max(p.stat().st_mtime_ns for p in [Path(__file__), Path(records.__file__), Path(inbox.__file__),
+                  Path(wake.__file__), Path(recovery.__file__), Path(progress.__file__),
+                  Path(team.__file__), Path(workspaces.__file__),
+                  Path(__file__).with_name("chat.py"), Path(__file__).with_name("threads.py")])
+    state = Path(tempfile.gettempdir()) / f"codex-overview-{root}-{version}.json"
+    if args.serve:
+        serve(root, state)
+    elif args.thread:
+        if str(args.thread) not in {task["id"] for task in read_threads(root)}:
+            parser.error("该子对话不在当前项目的主对话下")
+        print(launch(state) + "#thread/" + str(args.thread))
+    else:
+        print(launch(state))

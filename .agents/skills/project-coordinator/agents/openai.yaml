@@ -1,0 +1,4 @@
+interface:
+  display_name: "项目总管"
+  short_description: "用一个主对话讨论需求、按难度分配子代理、验收结果并简报进度"
+  default_prompt: "请用 $project-coordinator 统筹当前项目，先听我说需求，确定目标后按难度分工并验收。"

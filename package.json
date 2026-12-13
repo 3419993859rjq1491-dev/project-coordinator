@@ -1,0 +1,12 @@
+{
+  "name": "project-coordinator",
+  "version": "1.0.0-rc.1",
+  "private": true,
+  "description": "Offline browser regression tests for the project coordinator skill",
+  "scripts": {
+    "test": "node --test .agents/skills/project-coordinator/tests/bridge.cjs && node .agents/skills/project-coordinator/tests/panel.cjs && node .agents/skills/project-coordinator/tests/native-panel.cjs && node .agents/skills/project-coordinator/tests/native-panel.cjs --unbound"
+  },
+  "devDependencies": {
+    "playwright": "1.64.0"
+  }
+}

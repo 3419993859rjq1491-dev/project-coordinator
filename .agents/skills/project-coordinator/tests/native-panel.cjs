@@ -1,0 +1,555 @@
+// Default and --unbound use disposable fixtures. --live checks this thread's
+// registered worktrees and receipts through the real sidebar, read-only.
+const {chromium}=require('playwright');
+const {spawn,execFileSync}=require('node:child_process');
+const {randomUUID}=require('node:crypto');
+const {createInterface}=require('node:readline');
+const {once}=require('node:events');
+const assert=require('node:assert/strict');
+
+const live=process.argv.includes('--live');
+const unbound=process.argv.includes('--unbound');
+const root=live?process.env.CODEX_THREAD_ID:randomUUID();
+if(live)assert.ok(root&&!unbound,'--live requires CODEX_THREAD_ID and cannot use --unbound');
+const first=randomUUID(),second=randomUUID(),missing=randomUUID();
+const past=randomUUID(),claimed=randomUUID(),paused=randomUUID();
+const workspace={
+  repo:'X:/测试/示例仓库',branch:'codex/feature-0123456789-abcdefghijklmnopqrstuvwxyz',
+  path:'X:/临时工作树/独立工作/示例仓库',base:'0123456789abcdef0123456789abcdef01234567',
+  status:'dirty',changed:3,ahead:2,behind:0,checked:1760000000
+};
+const views={
+  [first]:workspace,
+  [missing]:{...workspace,branch:'codex/old',path:'X:/已清理/示例仓库',status:'missing',
+             changed:null,ahead:null,behind:null}
+};
+const fixture=`
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock
+import json, subprocess, sys, uuid
+sys.path.insert(0, str(Path('../scripts').resolve()))
+import overview, records, chat, workspaces, team, inbox
+subprocess.Popen = Mock(side_effect=AssertionError("Never start Codex or Git in a panel test"))
+root = '${root}'
+tasks = {'${first}':'首项', '${second}':'次项', '${missing}':'旧工作树', '${paused}':'暂停中的任务'}
+turns = {key:str(uuid.uuid4()) for key in tasks}
+def views(project):
+    if project == '${past}': return {}
+    assert project == root
+    return json.loads(r'${JSON.stringify(views)}')
+workspaces.views = views
+def team_views(project):
+    if project == '${past}': return []
+    assert project == root
+    common = dict(members=['${first}','${second}'], reviewer='${missing}')
+    return [
+        dict(**common, key='sum', title='汇总金额', state='changes', owner='${first}',
+             after=None, result='已提交汇总', feedback='补测空订单', round=1),
+        dict(**common, key='export', title='导出汇总', state='queued', owner=None,
+             after='sum', result='', feedback='', round=0),
+    ]
+team.views = team_views
+# Keep the real Chat, including its polling, per-task state and turn validation.
+# Replace only the model-facing subprocess.
+class FakeFork:
+    id = None
+    mode = 'fork'
+    process = Mock()
+    def open(self, project, source, turn):
+        assert project == root
+        self.check_turn(source, turn)
+        self.id = 'fake'
+        self.count = 0
+    def check_turn(self, source, turn):
+        assert source == '${first}' and turns[source] == turn
+    def ask(self, text, request_id, update):
+        self.count += 1
+        update(f'第{self.count}次答复：{text}')
+    def close(self):
+        pass
+chat.Fork = FakeFork
+def threads(project):
+    if project == '${past}': return []
+    assert project == root
+    return [dict(id=key, title=name, parent=root, path='/test/'+key,
+                 status='paused' if key == '${paused}' else 'done',
+                 updated=42, lastTurnId=turns[key], canReply=True, messages=[])
+            for key,name in tasks.items()]
+def history(project, task, cursor=None):
+    assert project == root and task in tasks and cursor is None
+    return dict(id=task, messages=[dict(id=task, role='agent', text=tasks[task]+'的公开回复')],
+                nextCursor=None, hasEarlier=False)
+overview.read_threads, overview.read_conversation = threads, history
+with TemporaryDirectory() as tmp:
+    records.DIRECTORY = Path(tmp).resolve()
+    import progress
+    records.record_path(root).write_text(json.dumps(dict(name='面板测试', focus='原目标')), encoding='utf-8')
+    records.record_path('${past}').write_text(json.dumps(dict(name='归档样例')), encoding='utf-8')
+    progress.publish(root, '已核对面板进度', 'working')
+    inbox.submit(root, '${first}', turns['${first}'], '仅供恢复检查的要求', '${claimed}')
+    inbox.claim(root, '${first}', '${claimed}', actor='${first}')
+    stalled = str(uuid.uuid4())
+    inbox.submit(root, '${paused}', turns['${paused}'], '保留暂停状态', stalled)
+    inbox.claim(root, '${paused}', stalled, actor='${paused}')
+    inbox.finish(root, '${paused}', stalled, 'blocked', '仍在等用户确认', actor='${paused}')
+    import sidebar
+    sidebar.main()
+`;
+
+function startServer(){
+  const entry=live?['../scripts/sidebar.py']:['-c',fixture];
+  const proc=spawn('python',['-B','-X','utf8','-u',...entry],{
+    cwd:__dirname,env:{...process.env,CODEX_THREAD_ID:unbound?'':root},windowsHide:true,
+    stdio:['pipe','pipe','inherit']
+  });
+  const closed=once(proc,'close');
+  const pending=new Map();
+  let seq=0;
+  const send=msg=>proc.stdin.write(JSON.stringify({jsonrpc:'2.0',...msg})+'\n');
+  createInterface({input:proc.stdout}).on('line',line=>{
+    const msg=JSON.parse(line);
+    const p=pending.get(msg.id);
+    if(!p)return;
+    if(msg.error)p.reject(new Error(JSON.stringify(msg.error)));
+    else p.resolve(msg.result);
+  });
+  proc.on('close',code=>{
+    for(const p of pending.values())p.reject(new Error('MCP server exited: '+code));
+  });
+  async function call(method,params={}){
+    const id=++seq;
+    const deadline=setTimeout(()=>pending.get(id)?.reject(new Error('MCP timeout: '+method)),8000);
+    try{
+      return await new Promise((resolve,reject)=>{
+        pending.set(id,{resolve,reject});
+        send({id,method,params});
+      });
+    }finally{clearTimeout(deadline);pending.delete(id)}
+  }
+  return {
+    call,send,
+    async close(){
+      proc.stdin.end();
+      const timer=setTimeout(()=>proc.kill(),4000);
+      try{assert.deepEqual(await closed,[0,null])}finally{clearTimeout(timer)}
+    }
+  };
+}
+
+// Use the coordinator's read-only CLI as the reference, independently of
+// the panel's RPC data. Never invoke Git on a path from a saved snapshot.
+function listRecords(script,...args){
+  const out=execFileSync('python',['-B','-X','utf8','../scripts/'+script,'list',...args],
+    {cwd:__dirname,encoding:'utf8',windowsHide:true});
+  return JSON.parse(out);
+}
+
+async function checkLivePanel(ui){
+  const tasks=listRecords('workspaces.py').filter(t=>t.child&&t.checked);
+  const jobs=listRecords('team.py');
+  assert.ok(tasks.length||jobs.length,'No checked worktree or team task in this thread');
+  const items=ui.locator('#teamBoard .team-item');
+  if(jobs.length){
+    await items.first().waitFor();
+    assert.equal(await items.count(),jobs.length);
+    for(const [i,job] of jobs.entries()){
+      assert.equal(await items.nth(i).locator('strong').textContent(),job.title);
+      assert.equal(await items.nth(i).locator('.row span').getAttribute('class'),job.state);
+      if(job.round){
+        const details=await items.nth(i).locator('details').textContent();
+        assert.ok(details.includes('第 '+job.round+' 轮')&&details.includes(job.result)&&
+          details.includes(job.feedback),'Wrong review for '+job.key);
+      }
+    }
+  }
+  const requests=listRecords('inbox.py','--all');
+  const dialog=ui.getByRole('dialog',{name:'Git 快照'});
+  const states={ready:'无改动',dirty:'有改动',missing:'工作树缺失',mismatch:'记录不符',unknown:'状态未知'};
+  const labels={queued:'待接收',received:'已接收',done:'已完成',blocked:'需跟进',cancelled:'已撤回'};
+  let count=0;
+  for(const task of tasks){
+    await ui.locator('#threadPicker').selectOption(task.child);
+    assert.equal(await ui.locator('#threadTools .git-branch').textContent(),task.branch);
+    await ui.getByRole('button',{name:'查看 Git 快照'}).click();
+    assert.equal(await dialog.locator('.git-state').textContent(),states[task.status]);
+    assert.deepEqual(await dialog.locator('code').allTextContents(),
+      [task.repo,task.branch,task.path,task.base]);
+    const summary=await dialog.innerText();
+    for(const [label,value,unit] of [['未提交改动',task.changed,'个文件'],
+        ['领先',task.ahead,'个提交'],['落后',task.behind,'个提交']]){
+      const expected=value===null?'未知':value+' '+unit;
+      assert.ok(summary.includes(label+' '+expected),'Wrong '+label+' for '+task.task);
+    }
+    await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+    await ui.locator('#hint').filter({hasText:'Enter 发送'}).waitFor();
+    const expected=requests.filter(r=>r.threadId===task.child);
+    const cards=ui.locator('#sideChat .receipt');
+    assert.equal(await cards.count(),expected.length,'Unexpected receipts for '+task.task);
+    for(const [index,item] of expected.entries()){
+      const card=cards.nth(index);
+      assert.equal(await card.locator('.row span').textContent(),labels[item.state]);
+      const lines=await card.locator('p').allTextContents();
+      assert.ok(lines[0]===item.text&&(!item.reply||lines[1]===item.reply),'Receipt mismatch for '+task.task);
+    }
+    count+=expected.length;
+  }
+  console.log('只读面板已核对 '+jobs.length+' 项团队任务、'+tasks.length+' 个工作树、'+count+' 条追加要求记录。');
+}
+
+// Only the parent handles MCP host traffic. The opaque-origin sandbox must
+// bootstrap and perform all reads and edits through its postMessage bridge.
+function mount({html,toolResult}){
+  const frame=document.createElement('iframe');
+  frame.setAttribute('sandbox','allow-scripts allow-forms');
+  frame.style.cssText='width:100vw;height:100vh;display:block;border:0';
+  document.body.style.margin='0';
+  const post=msg=>frame.contentWindow.postMessage({jsonrpc:'2.0',...msg},'*');
+  window.addEventListener('message',async event=>{
+    if(event.source!==frame.contentWindow||event.data?.jsonrpc!=='2.0')return;
+    const {method,params,id}=event.data;
+    if(method==='ui/request-display-mode'||method==='ui/notifications/size-changed'){
+      throw Error('Panel must leave host layout unchanged');
+    }
+    if(method==='ui/initialize'){
+      post({id,result:{
+        protocolVersion:'2026-01-26',hostInfo:{name:'qa',version:'1'},
+        hostCapabilities:{serverTools:{},message:{text:{}}},hostContext:{theme:'dark'}
+      }});
+    }else if(method==='ui/notifications/initialized'){
+      post({method:'ui/notifications/tool-input',params:{arguments:{}}});
+      post({method:'ui/notifications/tool-result',params:toolResult});
+    }else if(method==='ui/message'){
+      window.sentPrompts.push(params);
+      post({id,result:window.denyNextNotice?{accepted:false}:{}});
+      window.denyNextNotice=false;
+    }else if(method==='tools/call'){
+      try{post({id,result:await window.forwardTool(params)})}
+      catch(err){post({id,error:{code:-32603,message:err.message}})}
+    }else if(id!==undefined){
+      post({id,error:{code:-32601,message:'Unsupported method: '+method}});
+    }
+  });
+  window.sentPrompts=[];
+  frame.srcdoc=html;
+  document.body.append(frame);
+}
+
+async function run(){
+  const server=startServer(),errors=[],calls=[];
+  let browser;
+  try{
+    await server.call('initialize',{
+      protocolVersion:'2025-11-25',clientInfo:{name:'qa',version:'1'},
+      capabilities:{extensions:{'io.modelcontextprotocol/ui':{mimeTypes:['text/html;profile=mcp-app']}}}
+    });
+    server.send({method:'notifications/initialized'});
+    const {tools}=await server.call('tools/list');
+    const panel=tools.find(tool=>tool.name==='coordinator_panel');
+    const uri=panel?._meta?.ui?.resourceUri||panel?._meta?.['ui/resourceUri'];
+    assert.equal(uri,'ui://project-coordinator/panel-v1.html');
+    assert.deepEqual(panel._meta['openai/ui'].entrypoints,[{type:'thread'}]);
+    if(!live){
+      const other=randomUUID();
+      const fromHost=await server.call('tools/call',{name:panel.name,arguments:{},_meta:{threadId:other}});
+      assert.equal(fromHost._meta.root,other);
+      const wrong=await server.call('tools/call',{name:'coordinator_read',arguments:{root,path:'data'},_meta:{threadId:other}});
+      assert.equal(wrong._meta.panel.status,403);
+    }
+    const toolResult=await server.call('tools/call',{name:panel.name,arguments:{}});
+    assert.equal(toolResult._meta.root,unbound?null:root);
+    const {contents}=await server.call('resources/read',{uri});
+    assert.equal(contents[0].mimeType,'text/html;profile=mcp-app');
+    const channel=process.env.COORDINATOR_BROWSER==='chromium'?undefined:'msedge';
+    browser=await chromium.launch({channel,headless:true});
+    const page=await browser.newPage({viewport:{width:345,height:750}});
+    page.setDefaultTimeout(6500);
+    page.on('pageerror',err=>errors.push(err.message));
+    await page.route('**/*',route=>{
+      if(route.request().url()==='https://host.invalid/'){
+        return route.fulfill({contentType:'text/html',body:'<!doctype html><body></body>'});
+      }
+      errors.push('Unexpected network request: '+route.request().url());
+      return route.abort();
+    });
+    // Edge needs a site for the parent of a sandboxed srcdoc frame.
+    await page.goto('https://host.invalid/');
+    await page.exposeFunction('forwardTool',async params=>{
+      calls.push(params);
+      assert.ok(['coordinator_read','coordinator_update'].includes(params.name));
+      if(live)assert.equal(params.name,'coordinator_read','Live checks are read-only');
+      const result=await server.call('tools/call',params);
+      if(result.isError)errors.push(JSON.stringify(result.content));
+      return result;
+    });
+    if(!live){
+      // Model a host composer that already has keyboard focus before mount.
+      await page.evaluate(()=>{
+        const composer=document.createElement('input');
+        composer.style.position='absolute';
+        composer.style.left='-1000px';
+        document.body.append(composer);
+        composer.focus();
+      });
+    }
+    await page.evaluate(mount,{html:contents[0].text,toolResult});
+    const ui=page.frameLocator('iframe');
+    if(live){
+      await checkLivePanel(ui);
+      assert.ok(calls.length&&calls.every(c=>c.name==='coordinator_read'));
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    const wait=text=>ui.getByText(text,{exact:true}).first().waitFor();
+    const click=name=>ui.getByRole('button',{name,exact:true}).click();
+    const picker=ui.getByRole('dialog',{name:'选择本地项目'});
+    if(unbound)await picker.waitFor();else await wait('首项');
+    assert.equal(await page.evaluate(()=>document.activeElement.tagName),'INPUT');
+    if(unbound){
+      assert.ok(await ui.locator('main').evaluate(el=>el.inert));
+      await picker.getByRole('button',{name:/^面板测试/}).click();
+      await picker.waitFor({state:'hidden'});
+      assert.ok(!await ui.locator('main').evaluate(el=>el.inert));
+    }
+    await wait('首项');
+    const mainProgress=ui.locator('#mainProgress');
+    const checkProgress=()=>mainProgress.filter({hasText:'已核对面板进度'}).waitFor({state:'visible'});
+    await checkProgress();
+    const probe=ui.getByRole('button',{name:'测试唤醒',exact:true});
+    const recovery=ui.locator('#recoveryList');
+    const notify=recovery.getByRole('button',{name:'通知总管核查',exact:true});
+    assert.match(await recovery.innerText(),/待恢复/);
+    const pausedCard=recovery.locator('article').filter({hasText:'暂停中的任务'});
+    assert.equal(await pausedCard.count(),1);
+    assert.equal(await pausedCard.getByRole('button',{name:'通知总管核查'}).count(),0);
+    assert.equal(await probe.isVisible(),!unbound);
+    assert.equal(await notify.count(),unbound?0:1);
+    assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+    await ui.locator('#project').selectOption(past);
+    await wait('历史项目 · 只读');
+    assert.equal(await mainProgress.isVisible(),false);
+    assert.equal(await probe.isVisible(),false);
+    assert.equal(await recovery.isVisible(),false);
+    await ui.locator('#project').selectOption(root);
+    await wait('首项');
+    await checkProgress();
+    const board=ui.locator('#teamBoard .team-item');
+    assert.equal(await board.count(),2);
+    assert.deepEqual(await board.locator('strong').allTextContents(),['汇总金额','导出汇总']);
+    assert.match(await board.nth(0).innerText(),/需返工/);
+    assert.match(await board.nth(1).innerText(),/等待前置验收/);
+    await board.nth(0).locator('summary').click();
+    assert.match(await board.nth(0).innerText(),/补测空订单/);
+    const row=name=>ui.locator('.task').filter({hasText:name});
+    const switchTask=id=>ui.locator('#threadPicker').selectOption(id);
+    const dialog=ui.getByRole('dialog',{name:'Git 快照'});
+    const draft=ui.locator('#draft');
+    const ask=async(text,count)=>{
+      await draft.fill(text);
+      await ui.locator('#send:enabled').waitFor();
+      await draft.press('Enter');
+      await wait('第'+count+'次答复：'+text);
+      assert.equal(await draft.inputValue(),'');
+    };
+    assert.equal(await ui.locator('.task').count(),4);
+    assert.equal(await row('首项').locator('.git-branch').textContent(),workspace.branch);
+    assert.match(await row('首项').locator('.git-state').innerText(),/有改动/);
+    assert.equal(await row('次项').locator('.git-line').count(),0);
+    assert.match(await row('旧工作树').locator('.git-state').innerText(),/工作树缺失/);
+    await row('首项').click();
+    await wait('首项的公开回复');
+    await checkProgress();
+    await click('查看 Git 快照');
+    await dialog.waitFor();
+    const summary=await dialog.innerText();
+    for(const field of [workspace.repo,workspace.branch,workspace.path,workspace.base,
+                        '领先 2 个提交','落后 0 个提交','改动 3 个文件']){
+      assert.ok(summary.includes(field),'Snapshot missing '+field);
+    }
+    assert.ok(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth),'Git dialog overflows the panel');
+    // Unprivileged app hosts need the manual copy path. Never write to the
+    // machine's clipboard, even if the test browser happens to allow access.
+    await dialog.evaluate(()=>{
+      Object.defineProperty(navigator,'clipboard',{value:undefined,configurable:true});
+    });
+    for(const [button,expected] of [['复制分支',workspace.branch],
+                                    ['复制工作树路径',workspace.path],['复制基线提交',workspace.base]]){
+      await click(button);
+      assert.match(await dialog.getByRole('status').innerText(),/Ctrl\+C/);
+      assert.equal(await dialog.evaluate(()=>window.getSelection().toString()),expected);
+    }
+    await click('关闭');
+    await ui.locator('#askMode').click();
+    const wake=ui.locator('#wake');
+    assert.equal(await wake.isVisible(),false);
+    await ask('改动范围',1);
+    await draft.fill('草稿仅属于首项');
+    await switchTask(missing);
+    await wait('旧工作树的公开回复');
+    await click('查看 Git 快照');
+    assert.match(await dialog.innerText(),/工作树缺失/);
+    assert.match(await dialog.innerText(),/改动 未知/);
+    assert.doesNotMatch(await dialog.innerText(),/改动 3 个文件|领先 2 个提交|落后 0 个提交/);
+    await click('关闭');
+    await switchTask(second);
+    await wait('次项的公开回复');
+    assert.equal(await ui.locator('#threadTools .git-line').count(),0);
+    assert.equal(await draft.inputValue(),'');
+    assert.equal(await ui.getByText('首项的公开回复').count(),0);
+    assert.equal(await ui.getByText('第1次答复：改动范围').count(),0);
+    await ui.locator('#requestMode').click();
+    assert.equal(await wake.isVisible(),!unbound);
+    if(!unbound){
+      assert.ok(await wake.isChecked());
+      await wake.uncheck();
+    }
+    await draft.fill('只在临时项目里验证回执');
+    await ui.locator('#send:enabled').click();
+    await wait('待接收');
+    assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+    await switchTask(first);
+    await wait('首项的公开回复');
+    assert.equal(await ui.getByText('只在临时项目里验证回执').count(),0);
+    assert.equal(await draft.inputValue(),'草稿仅属于首项');
+    await switchTask(second);
+    await wait('待接收');
+    assert.equal(await ui.locator('#threadTools .git-line').count(),0);
+    const requests=()=>calls.filter(c=>c.arguments.path==='request/'+second);
+    const checkNotice=async count=>{
+      const prompts=await page.evaluate(()=>window.sentPrompts);
+      assert.equal(prompts.length,count);
+      const {requestId,text}=requests().at(-1).arguments.body;
+      const notice=prompts.at(-1);
+      assert.equal(notice.role,'user');
+      assert.equal(notice.content.length,1);
+      for(const id of [root,second,requestId])assert.ok(notice.content[0].text.includes(id));
+      assert.ok(!JSON.stringify(notice).includes(text));
+    };
+    if(unbound){
+      assert.equal(await ui.getByRole('button',{name:'通知主对话'}).count(),0);
+    }else{
+      await click('通知主对话');
+      await wait('已通知主对话');
+      await checkNotice(1);
+    }
+    await click('撤回');
+    await wait('已撤回');
+    if(!unbound){
+      await wake.check();
+      for(const denied of [false,true]){
+        const text=denied?'模拟宿主拒绝后的要求':'模拟自动通知的要求';
+        await page.evaluate(value=>{window.denyNextNotice=value},denied);
+        await draft.fill(text);
+        await draft.press('Enter');
+        const card=ui.locator('#sideChat .receipt').filter({hasText:text});
+        await card.getByText('待接收',{exact:true}).waitFor();
+        if(denied){
+          const retry=card.getByRole('button',{name:'重试通知'});
+          await retry.waitFor();
+          await checkNotice(3);
+          await retry.click();
+        }
+        await card.getByText('已通知主对话',{exact:true}).waitFor();
+        await checkNotice(denied?4:2);
+        assert.equal(requests().length,denied?3:2);
+        if(denied)continue; // Recheck the successful retry in a fresh iframe below.
+        await card.getByRole('button',{name:'撤回'}).click();
+        await card.getByText('已撤回',{exact:true}).waitFor();
+      }
+    }
+    await switchTask(first);
+    await wait('首项的公开回复');
+    await wait('第1次答复：改动范围');
+    assert.match(await ui.locator('#threadTools .git-line').innerText(),/有改动/);
+    assert.equal(await draft.inputValue(),'草稿仅属于首项');
+    assert.equal(await ui.getByText('已撤回').count(),0);
+    await ask('验收依据',2);
+    assert.equal(await page.evaluate(()=>window.sentPrompts.length),unbound?0:4);
+    await ui.locator('#tasks').click();
+    await wait('首项');
+    await ui.locator('#context').click();
+    await wait('原目标');
+    await click('编辑项目资料');
+    await ui.getByLabel('目标',{exact:true}).fill('更改后的目标');
+    await click('保存');
+    await wait('更改后的目标');
+    assert.ok(calls.some(c=>c.name==='coordinator_read'));
+    const updates=path=>calls.filter(c=>c.name==='coordinator_update'&&c.arguments.path===path)
+      .map(c=>c.arguments.body);
+    const wakes=updates('wake/'+second);
+    assert.deepEqual(wakes.map(w=>w.state),unbound?[]:[
+      'sending','sent','sending','sent','sending','failed','sending','sent']);
+    for(let i=0;i<wakes.length;i+=2){
+      const {requestId,attempt}=wakes[i];
+      assert.ok(attempt);
+      assert.equal(requestId,requests()[Math.min(i/2,2)].arguments.body.requestId);
+      assert.equal(wakes[i+1].requestId,requestId);
+      assert.equal(wakes[i+1].attempt,attempt);
+    }
+    assert.equal(new Set(wakes.map(w=>w.attempt)).size,wakes.length/2);
+    assert.equal(updates('probe').length,0);
+    if(!unbound){
+      // A fresh document drops drafts and all client-side maps. The server
+      // should still report this notice without another implicit send.
+      await page.reload();
+      await page.evaluate(mount,{html:contents[0].text,toolResult});
+      await wait('首项');
+      await switchTask(second);
+      const retryCard=ui.locator('#sideChat .receipt').filter({hasText:'模拟宿主拒绝后的要求'});
+      await retryCard.getByText('已通知主对话',{exact:true}).waitFor();
+      await retryCard.getByRole('button',{name:'撤回'}).click();
+      await retryCard.getByText('已撤回',{exact:true}).waitFor();
+      await ui.locator('#tasks').click();
+      await wait('首项');
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+
+      await probe.click();
+      await wait('等待总管确认');
+      assert.ok(await probe.isDisabled());
+      const tests=updates('probe');
+      assert.equal(tests.length,1);
+      assert.ok(tests[0].id);
+      const prompts=await page.evaluate(()=>window.sentPrompts);
+      assert.equal(prompts.length,1);
+      const message=prompts[0].content[0].text;
+      for(const part of ['唤醒测试',root,tests[0].id])assert.ok(message.includes(part));
+      assert.doesNotMatch(message,/仅供恢复检查的要求|模拟宿主拒绝后的要求/);
+      await notify.click();
+      await wait('已通知核查');
+      assert.ok(await recovery.getByRole('button',{name:'已通知核查'}).isDisabled());
+      const sent=await page.evaluate(()=>window.sentPrompts);
+      assert.equal(sent.length,2);
+      const check=sent[1].content[0].text;
+      assert.ok(check.includes(root)&&check.includes(first));
+      assert.ok(!check.includes('仅供恢复检查的要求'));
+    }
+    const changes=Array.from({length:unbound?1:2},()=>['request/'+second,'cancel/'+second]).flat();
+    if(!unbound)changes.push('request/'+second);
+    const expected=['chat/'+first,...changes,'chat/'+first,'record'];
+    if(!unbound)expected.push('cancel/'+second,'probe');
+    assert.deepEqual(calls.filter(c=>c.name==='coordinator_update').map(c=>c.arguments.path)
+      .filter(path=>path!=='wake/'+second),expected);
+    // Verify persistence via a new independent round trip, outside UI state.
+    const snapshot=await server.call('tools/call',{name:'coordinator_read',arguments:{path:'data',root}});
+    assert.equal(snapshot._meta.panel.body.focus,'更改后的目标');
+    const tasks=snapshot._meta.panel.body.threads;
+    assert.deepEqual(tasks.find(t=>t.id===first).git,workspace);
+    assert.ok(!tasks.find(t=>t.id===second).git);
+    for(const tid of [first,second,missing,paused]){
+      const result=await server.call('tools/call',{name:'coordinator_read',arguments:{path:'chat/'+tid,root}});
+      const items=result._meta.panel.body.requests;
+      if(tid===first)assert.deepEqual(items.map(item=>[item.id,item.state]),[[claimed,'received']]);
+      else if(tid===paused)assert.deepEqual(items.map(item=>item.state),['blocked']);
+      else assert.deepEqual(items.map(item=>item.state),tid===second?requests().map(()=>'cancelled'):[]);
+    }
+    assert.deepEqual(errors,[]);
+    console.log('Native panel passed ('+(unbound?'chooser':'bound')+'): MCP sandbox, Git/task switching, team board, follow-ups, requests, '+(unbound?'notification isolation':'notification retry')+', context save.');
+  }catch(err){
+    console.error({errors,calls:calls.map(c=>[c.name,c.arguments.path])});
+    throw err;
+  }finally{
+    try{await browser?.close()}finally{await server.close()}
+  }
+}
+run().catch(err=>{console.error(err);process.exitCode=1});
