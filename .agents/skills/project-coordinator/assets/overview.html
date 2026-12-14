@@ -1126,7 +1126,8 @@ async function editProject(e){
       })};
     save.disabled=cancel.disabled=true;
     try{
-      await writeRecord({action:'context',fields},base);
+      await writeRecord(restore?{action:'handover',sourceVersion:source.version,fields}:
+        {action:'context',fields},base);
       dlg.close();
       tab='context';
       await refresh(base.root,true);
