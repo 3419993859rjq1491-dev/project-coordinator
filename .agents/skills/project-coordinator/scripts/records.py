@@ -12,6 +12,7 @@ from uuid import UUID
 from threads import PROJECT
 
 DIRECTORY = PROJECT / ".coordinator"
+CONTEXT_FIELDS = ("name", "focus", "notes", "suggestions", "files")
 
 
 class Conflict(Exception):
@@ -98,7 +99,7 @@ def _files(items):
 
 
 def update_context(data, fields, root):
-    if set(fields) != {"name", "focus", "notes", "files", "suggestions", "previous"}:
+    if set(fields) != {*CONTEXT_FIELDS, "previous"}:
         raise ValueError
     previous = fields["previous"]
     if previous != data.get("previous", ""):
@@ -108,18 +109,27 @@ def update_context(data, fields, root):
                 files=_files(fields["files"]), previous=previous)
 
 
-def handover(root, source, conclusions=(), confirm=None):
+def handover(root, source, conclusions=(), confirm=None, *, include=None):
     """Preview or confirm a merger of local context. Never adopt a historical task."""
     base, version = read(root)
     old, source_version = read(source)
     if not source_version or root == source:
         raise ValueError("请指定其他主对话的已有记录。")
+    groups = list(dict.fromkeys(CONTEXT_FIELDS if include is None else include))
+    if groups != ["none"] and not set(groups).issubset(CONTEXT_FIELDS):
+        raise ValueError("none 不能与其他资料组混用。")
+    incoming = {key: old[key] for key in CONTEXT_FIELDS if key in groups and key in old}
+    children = list(dict.fromkeys(conclusions))
 
     def merged(key):
-        return list(dict.fromkeys(_lines(base.get(key, [])) + _lines(old.get(key, []))))
+        lines = _lines(base.get(key, []))
+        for line in _lines(incoming.get(key, [])):
+            if line not in lines:
+                lines.append(line)
+        return lines
 
     notes = merged("notes")
-    for child in dict.fromkeys(conclusions):
+    for child in children:
         if not isinstance(child, str) or str(UUID(child)) != child:
             raise ValueError
         task = old.get("threads", {}).get(child)
@@ -131,19 +141,23 @@ def handover(root, source, conclusions=(), confirm=None):
         note = f"历史验收摘要（仅旧记录，需复核）主对话 {source}，子任务 {child} · {summary}"
         if note not in notes:
             notes.append(note)
-    files = {}
-    for project in (base, old):
-        for item in _files(project.get("files", [])):
-            files.setdefault(item["path"], item)
+    files = _files(base.get("files", []))
+    paths = {item["path"] for item in files}
+    for item in _files(incoming.get("files", [])):
+        if item["path"] not in paths:
+            files.append(item)
+            paths.add(item["path"])
     goals = _text(base.get("focus", ""), 3000).splitlines()
-    for line in _text(old.get("focus", ""), 3000).splitlines():
+    for line in _text(incoming.get("focus", ""), 3000).splitlines():
         if line.strip() and line not in goals:
             goals.append(line)
     fields = {}
-    update_context(fields, dict(name=base.get("name") or old.get("name", ""),
+    update_context(fields, dict(name=base.get("name") or incoming.get("name", ""),
                                focus="\n".join(goals), previous=source, notes=notes,
-                               suggestions=merged("suggestions"), files=list(files.values())), root)
-    preview = dict(root=root, version=version, source=source, sourceVersion=source_version, fields=fields)
+                               suggestions=merged("suggestions"), files=files), root)
+    # Different selections may produce identical fields if content is already present.
+    preview = dict(root=root, version=version, source=source, sourceVersion=source_version,
+                   include=groups, conclusions=children, fields=fields)
     token = sha256(json.dumps(preview, sort_keys=True).encode()).hexdigest()
     if confirm is None:
         return dict(preview, token=token, applied=False)

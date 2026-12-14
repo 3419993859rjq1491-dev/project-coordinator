@@ -342,6 +342,8 @@ def main(argv=None):
     parser.add_argument("--project", type=UUID, help="与 --list 配合只读查看指定历史记录")
     parser.add_argument("--thread", type=UUID, help="在右侧直接打开指定子对话")
     parser.add_argument("--handover", type=UUID, help="预览从指定历史主对话接续的资料")
+    parser.add_argument("--include", action="append", choices=(*records.CONTEXT_FIELDS, "none"),
+                        help="仅带入选定的历史资料组，可重复。默认全部，none 仅保留来源和选定结论")
     parser.add_argument("--conclusion", type=UUID, action="append", default=[],
                         help="随资料带入指定历史子任务保存的验收结论，可重复")
     parser.add_argument("--confirm", metavar="TOKEN", help="确认与该预览编号相符的接续操作")
@@ -353,16 +355,19 @@ def main(argv=None):
     if args.handover:
         if args.projects or args.list or args.project or args.serve or args.thread:
             parser.error("--handover 不能与查看或启动面板的选项混用。")
+        if args.include and "none" in args.include and len(set(args.include)) > 1:
+            parser.error("--include none 不能与其他资料组混用。")
         try:
-            result = records.handover(root, str(args.handover), map(str, args.conclusion), args.confirm)
+            result = records.handover(root, str(args.handover), map(str, args.conclusion), args.confirm,
+                                      include=args.include)
         except records.Conflict as exc:
             parser.error(str(exc))
         except (OSError, RecursionError, ValueError, sqlite3.Error):
             parser.error("无法接续。请核对项目来源、验收结论和资料格式，避免循环引用或超出长度限制。")
         print(json.dumps(result, ensure_ascii=False))
         return
-    if args.conclusion or args.confirm is not None:
-        parser.error("--conclusion 和 --confirm 仅用于 --handover。")
+    if args.include or args.conclusion or args.confirm is not None:
+        parser.error("--include、--conclusion 和 --confirm 仅用于 --handover。")
     if args.projects:
         print(json.dumps(records.catalog(root), ensure_ascii=False))
         sys.exit()
