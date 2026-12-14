@@ -1,5 +1,6 @@
 """Single-pass checks use synthetic threads and private, disposable databases."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
 import json
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import inbox
 import patrol
 import records
+import team
 import wake
 
 
@@ -156,6 +158,144 @@ class PatrolTests(unittest.TestCase):
             patrol.main([])
         self.assertEqual(error.exception.code, 1)
         self.assertEqual(json.loads(out.getvalue()), {"complete": False, "items": [], "error": "RuntimeError"})
+
+
+class ReservationTests(unittest.TestCase):
+    def setUp(self):
+        self.root, self.a, self.b, self.judge, self.turn, self.req = (str(uuid4()) for _ in range(6))
+        self.threads = [dict(id=tid, parent=self.root, status="done", lastTurnId=self.turn,
+                             canReply=True, messages=["private"])
+                        for tid in (self.a, self.b, self.judge)]
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        for mocked in (patch.object(records, "DIRECTORY", self.folder),
+                       patch.dict(os.environ, CODEX_THREAD_ID=self.root),
+                       patch.object(patrol, "read_threads", return_value=self.threads),
+                       patch.object(team, "read_threads", return_value=self.threads),
+                       patch("subprocess.Popen", side_effect=AssertionError("unexpected process"))):
+            mocked.start()
+            self.addCleanup(mocked.stop)
+
+    def items(self, **kwargs):
+        result = patrol.inspect(self.root, **kwargs)
+        self.assertNotIn("private", str(result))
+        return result["items"]
+
+    def cli(self, *args, conflict=False):
+        out = StringIO()
+        with redirect_stdout(out):
+            if conflict:
+                with self.assertRaises(SystemExit) as e:
+                    patrol.main(args)
+                self.assertEqual(e.exception.code, 1)
+            else:
+                patrol.main(args)
+        result = json.loads(out.getvalue())
+        self.assertNotIn("private", str(result))
+        if conflict:
+            self.assertEqual(result, {"complete": False, "items": [], "error": "ReservationConflict"})
+        return result
+
+    def test_parallel_reserves_exclude_other_candidates_and_busy_recipient(self):
+        team.add(self.root, self.root, "one", "private", [self.a, self.b], self.judge)
+        [item] = self.items()
+
+        def attempt(_):
+            try:
+                return patrol.inspect(self.root, reserve=item["token"])["reserved"]
+            except patrol.ReservationConflict:
+                return None
+
+        with ThreadPoolExecutor(4) as pool:
+            winners = [winner for winner in pool.map(attempt, range(8)) if winner]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(winners[0]["threadId"], self.a)
+        self.assertEqual(team.list_items(self.root, self.root)[0]["state"], "queued")
+        team.add(self.root, self.root, "two", "private", [self.a, self.b], self.judge)
+        before = {p.name: p.read_bytes() for p in self.folder.iterdir()}
+        first, second = self.items()
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.folder.iterdir()})
+        self.assertNotIn(b"private", before["patrol.sqlite3"])
+        self.assertEqual((first["action"], first["threadId"]), ("review", self.a))
+        self.assertEqual((second["action"], second["threadId"]), ("claim", self.b))
+        self.threads[0].update(status="running", canReply=False)
+        self.assertEqual(self.items()[0]["action"], "wait")
+        self.threads[0].update(status="done", canReply=True, lastTurnId=str(uuid4()))
+        stalled = self.items()[0]
+        self.assertEqual(stalled["action"], "review")
+        self.assertEqual(stalled["reservation"], winners[0]["reservation"])
+        self.assertEqual(self.items(pause=[self.a])[0]["action"], "hold")
+
+    def test_stale_turn_notification_pause_and_withdrawal_rechecked(self):
+        inbox.submit(self.root, self.a, self.turn, "private", self.req)
+        token = self.cli()["items"][0]["token"]
+        self.cli("--reserve", token, "--paused", conflict=True)
+        self.cli("--reserve", token, "--pause", self.b, conflict=True)
+        self.threads[0]["lastTurnId"] = str(uuid4())
+        self.cli("--reserve", token, conflict=True)
+        self.threads[0]["lastTurnId"] = self.turn
+        attempt = str(uuid4())
+        wake.begin(self.root, self.a, self.req, attempt)
+        self.cli("--reserve", token, conflict=True)
+        wake.finish(self.root, self.a, self.req, attempt, "sent")
+        self.assertEqual(self.items()[0]["action"], "wait")
+        self.cli("--reserve", token, conflict=True)
+        inbox.cancel(self.root, self.a, self.req)
+        self.cli("--reserve", token, conflict=True)
+        self.assertEqual(self.cli(), {"complete": True, "items": []})
+
+    def test_cli_release_and_roots_do_not_replay_or_cross_child_boundaries(self):
+        for child in (self.a, self.b):
+            inbox.submit(self.root, child, self.turn, "private", self.req)
+        one, two = self.items()
+        old = one["token"]
+        handle = self.cli("--reserve", old)["reserved"]["reservation"]
+        self.cli("--reserve", old, conflict=True)
+        self.assertEqual(self.items()[1]["token"], two["token"])
+        other = str(uuid4())
+        with patch.dict(os.environ, CODEX_THREAD_ID=other):
+            self.cli("--release", handle, conflict=True)
+            inbox.submit(other, self.a, self.turn, "private", self.req)
+            with patch.object(patrol, "read_threads", return_value=[dict(self.threads[0], parent=other)]):
+                self.assertEqual(self.cli()["items"][0]["action"], "claim")
+                self.cli("--reserve", old, conflict=True)
+        self.assertEqual(self.cli("--release", handle), {"released": handle})
+        self.cli("--reserve", old, conflict=True)
+        new = self.items()[0]["token"]
+        self.assertNotEqual(new, old)
+        self.cli("--reserve", new)
+        self.cli("--release", handle, conflict=True)
+        inbox.claim(self.root, self.a, self.req, actor=self.a)
+        self.assertEqual(self.items()[0]["action"], "resume")
+
+    def test_progress_unlocks_only_original_roles_and_respects_review_limit(self):
+        team.add(self.root, self.root, "job", "private", [self.a], self.judge)
+        team.transition(self.root, self.a, "job", "claim")
+        [working] = self.items()
+        self.cli("--reserve", working["token"])
+        self.threads[0]["lastTurnId"] = str(uuid4())
+        self.assertEqual(self.items()[0]["action"], "review")
+        team.transition(self.root, self.a, "job", "submit", "private")
+        [first] = self.items()
+        self.assertEqual(first["threadId"], self.judge)
+        self.cli("--reserve", first["token"], "--pause", self.a, conflict=True)
+        self.cli("--reserve", first["token"])
+        self.threads[2]["lastTurnId"] = str(uuid4())
+        self.assertEqual(self.items()[0]["action"], "review")
+        team.transition(self.root, self.judge, "job", "changes", "private")
+        [rework] = self.items()
+        self.assertEqual(rework["threadId"], self.a)
+        self.cli("--reserve", rework["token"])
+        team.transition(self.root, self.a, "job", "submit", "private")
+        [second] = self.items()
+        self.assertEqual((second["round"], second["threadId"]), (2, self.judge))
+        self.cli("--reserve", first["token"], conflict=True)
+        self.cli("--reserve", second["token"])
+        team.transition(self.root, self.judge, "job", "changes", "private")
+        [stopped] = self.items()
+        self.assertEqual(stopped["action"], "review")
+        self.assertNotIn("token", stopped)
 
 
 if __name__ == "__main__":
