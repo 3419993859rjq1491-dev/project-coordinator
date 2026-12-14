@@ -426,12 +426,17 @@ async function run(){
       assert.equal(await draft.inputValue(),'');
     };
     assert.equal(await ui.locator('.task').count(),4);
+    assert.ok(await ui.locator('#entries').evaluate(el=>
+      !!(el.querySelector('.task').compareDocumentPosition(el.querySelector('#teamBoard'))&
+         Node.DOCUMENT_POSITION_FOLLOWING)));
     assert.equal(await row('首项').locator('.git-branch').textContent(),workspace.branch);
     assert.match(await row('首项').locator('.git-state').innerText(),/有改动/);
     assert.equal(await row('次项').locator('.git-line').count(),0);
     assert.match(await row('旧工作树').locator('.git-state').innerText(),/工作树缺失/);
     await row('首项').click();
     await wait('首项的公开回复');
+    assert.equal(await ui.locator('a[href^="codex://threads/"]').count(),0);
+    assert.equal(page.context().pages().length,1);
     await checkProgress();
     await checkSplit(page,ui);
     await click('查看 Git 快照');

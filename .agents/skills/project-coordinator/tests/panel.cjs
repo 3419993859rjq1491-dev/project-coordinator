@@ -162,6 +162,12 @@ async function run(){
     assert.ok(await page.locator('#original').isHidden());
     await page.locator('#more summary').click();
     assert.ok(await page.locator('#original').isVisible());
+    assert.equal(await page.locator('a[href^="codex://threads/"]').count(),0);
+    await page.evaluate(()=>window.denyCopy=false);
+    const address=page.url();
+    await page.locator('#original').click();
+    assert.equal(await page.evaluate(()=>window.copied),'codex://threads/'+await page.locator('#threadPicker').inputValue());
+    assert.equal(page.url(),address);
     await page.keyboard.press('Escape');
     assert.ok(await page.locator('#original').isHidden());
     await click('查看更早的回复');

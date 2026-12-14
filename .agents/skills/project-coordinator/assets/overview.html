@@ -271,7 +271,7 @@ dialog .actions{justify-content:flex-end}
         <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="4"/></svg>
       </summary>
       <div id="morePanel">
-        <a id="original" class="row" hidden>在主窗口打开原对话</a>
+        <span id="original" hidden></span>
         <p class="sub">Windows 快捷键</p>
         <p class="row shortcut">全视图切回聊天 <kbd>Ctrl+Alt+B</kbd></p>
         <p class="row shortcut">切换布局 <kbd>Ctrl+Shift+B</kbd></p>
@@ -515,7 +515,8 @@ function tasks(view){
     search.dataset.root=data.root;search.value='';folded.clear();
   }
   $('taskTools').hidden=!list.length;
-  if(!search.value.trim()){
+  function extraPanels(){
+    if(search.value.trim())return;
     if(!data.historical){
       wakeTest(view);
       recoveryList(view);
@@ -527,7 +528,7 @@ function tasks(view){
     const empty=elem('div','task-empty');
     empty.append(icon('tasks'),elem('h2','','暂无子任务'),elem('p','',data.historical?
       '这份项目记录中没有可显示的子任务。':'在主对话里交代工作，分派后的任务会显示在这里。'));
-    view.append(empty);return;
+    view.append(empty);extraPanels();return;
   }
   const accepted=list.filter(t=>t.status==='accepted').length;
   const attention=list.filter(t=>t.pending||['waiting','blocked','review'].includes(t.status)).length;
@@ -543,7 +544,11 @@ function tasks(view){
     empty.append(elem('h2','','没有匹配的任务'),button('action','清空搜索',()=>{search.value='';render();search.focus()}));
     view.append(empty);return;
   }
-  for(const [state,label] of Object.entries(labels)){
+  // Keep current agents ahead of the ledger, with accepted history last.
+  const order=['running','waiting','blocked','review','unknown','done','paused','accepted'];
+  for(const state of order){
+    if(state==='accepted')extraPanels();
+    const label=labels[state];
     const group=hits.filter(t=>t.status===state).sort((a,b)=>b.updated-a.updated);
     if(!group.length)continue;
     const key=query?'search-'+state:state;
@@ -1156,12 +1161,12 @@ async function writeRecord(change,base){
   const result=await res.json();
   if(!res.ok)throw Error(result.error||'操作未确认，请刷新。');
 }
-function copyRequest(label,text){
+function copyRequest(label,text,success='已复制，粘贴到主对话发送'){
   return button('action',label,async e=>{
     const b=e.currentTarget;
     try{
       await navigator.clipboard.writeText(text());
-      b.textContent='已复制，粘贴到主对话发送';
+      b.textContent=success;
       setTimeout(()=>b.textContent=label,2600);
     }catch{
       if(!document.hasFocus()||document.activeElement!==b)return;
@@ -1334,8 +1339,6 @@ function render(entering=false){
   $('status').textContent=t?labels[t.status]:'';
   $('status').className=t?'sub '+t.status:'sub';
   $('original').hidden=!t||!!t.savedOnly;
-  if(!$('original').hidden)$('original').href='codex://threads/'+encodeURIComponent(t.id);
-  else $('original').removeAttribute('href');
   $('content').setAttribute('aria-label',t?'子对话 · '+t.title:'项目内容');
   taskMenu();
   if(t){
@@ -1400,7 +1403,9 @@ window.addEventListener('hashchange',()=>{
   if(data?.threads.some(t=>t.id===id))select(id);
   else select(null,location.hash==='#context'?'context':'tasks');
 });
-$('original').append(icon('open'));
+const copyThread=copyRequest('复制原对话链接',()=>'codex://threads/'+encodeURIComponent(current().id),'已复制链接');
+copyThread.id='original';copyThread.className='row';copyThread.hidden=true;
+$('original').replaceWith(copyThread);
 $('refresh').append(icon('refresh'));$('refresh').onclick=()=>refresh();
 document.addEventListener('visibilitychange',()=>{
   clearTimeout(timer);
