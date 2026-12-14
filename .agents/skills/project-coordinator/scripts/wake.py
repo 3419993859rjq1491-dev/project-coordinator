@@ -8,6 +8,7 @@ import sqlite3
 import time
 
 import inbox
+import threads
 
 
 _WAIT = {"sending": 45, "sent": 90}
@@ -102,7 +103,7 @@ def views(root, child):
     return _read(_queued, root, child) or {}
 
 
-def start_probe(root, probe_id):
+def start_probe(root, probe_id, *, idle_turn=None):
     inbox._identifier(root)
     inbox._identifier(probe_id)
     with inbox._write(create=True) as db:
@@ -110,12 +111,23 @@ def start_probe(root, probe_id):
             root TEXT NOT NULL, id TEXT NOT NULL, created INTEGER NOT NULL,
             confirmed INTEGER, PRIMARY KEY(root, id))""")
         now = int(time.time())
+        if idle_turn is not None:
+            inbox._identifier(idle_turn)
+            current = _probe(db, root, now)
+            if current and current["state"] == "pending":
+                raise inbox.Conflict("已有测试正在等待确认。")
+            db.execute("""CREATE TABLE IF NOT EXISTS idle_probes (
+                root TEXT NOT NULL, id TEXT NOT NULL, prior TEXT NOT NULL,
+                observed INTEGER, PRIMARY KEY(root, id))""")
         try:
             db.execute("INSERT INTO wake_probes(root,id,created) VALUES(?,?,?)",
                        (root, probe_id, now))
         except sqlite3.IntegrityError as exc:
             raise inbox.Conflict("此测试编号已使用。") from exc
-        return {"id": probe_id, "created": now, "confirmed": None, "state": "pending"}
+        if idle_turn is not None:
+            db.execute("INSERT INTO idle_probes(root,id,prior) VALUES(?,?,?)",
+                       (root, probe_id, idle_turn))
+        return _probe(db, root, now)
 
 
 def _probe(db, root, now):
@@ -125,6 +137,12 @@ def _probe(db, root, now):
         WHERE root=? ORDER BY rowid DESC LIMIT 1""", (root,)).fetchone()
     if not row:
         return None
+    row = dict(row)
+    if _exists(db, "idle_probes"):
+        evidence = db.execute("SELECT prior, observed FROM idle_probes WHERE root=? AND id=?",
+                              (root, row["id"])).fetchone()
+        if evidence:
+            row.update(idleTurn=evidence["prior"], newTurn=bool(evidence["observed"]))
     if row["confirmed"] is not None:
         return dict(row, state="confirmed")
     expired = now - row["created"] >= _PROBE_TTL
@@ -138,6 +156,15 @@ def probe(root):
 def confirm(root, probe_id):
     inbox._identifier(root)
     inbox._identifier(probe_id)
+    # Never hold the inbox write lock while waiting for a native read.
+    pending = probe(root)
+    observed = False
+    if (pending and pending["id"] == probe_id and pending["state"] == "pending"
+            and pending.get("idleTurn")):
+        try:
+            observed = threads.probe_started_turn(root, pending["idleTurn"], probe_id)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            pass  # Delivery can still be confirmed, idle startup cannot.
     with inbox._write() as db:
         now = int(time.time())
         current = _probe(db, root, now)
@@ -146,20 +173,27 @@ def confirm(root, probe_id):
         if current["state"] == "pending":
             db.execute("UPDATE wake_probes SET confirmed=? WHERE root=? AND id=?",
                        (now, root, probe_id))
-            current.update(state="confirmed", confirmed=now)
+            if current.get("idleTurn"):
+                db.execute("UPDATE idle_probes SET observed=? WHERE root=? AND id=?",
+                           (int(observed), root, probe_id))
+            return _probe(db, root, now)
         return current
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="仅查验当前主对话的唤醒测试。")
+    parser = argparse.ArgumentParser(description="查验当前主对话的空闲状态与唤醒测试。")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status", help="查看最近一次测试")
+    commands.add_parser("idle", help="只读核对最新原生轮次，不发送测试")
     commands.add_parser("confirm", help="确认收到测试通知").add_argument("probe_id")
     args = parser.parse_args(argv)
     try:
-        root = os.environ.get("CODEX_THREAD_ID")
-        result = confirm(root, args.probe_id) if args.action == "confirm" else probe(root)
-    except (inbox.Conflict, ValueError, OSError, sqlite3.Error) as exc:
+        root = inbox._identifier(os.environ.get("CODEX_THREAD_ID"))
+        if args.action == "idle":
+            result = threads.idle_status(root)
+        else:
+            result = confirm(root, args.probe_id) if args.action == "confirm" else probe(root)
+    except (inbox.Conflict, ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False))
 

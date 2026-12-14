@@ -23,7 +23,7 @@ function element(tag) {
   };
 }
 
-function setup({entry = root, capable = true, failInit = false} = {}) {
+function setup({entry = root, capable = true, failInit = false, extended = false} = {}) {
   const sent = [], timers = new Map();
   let message, refreshes = 0;
   const main = element('main');
@@ -39,7 +39,8 @@ function setup({entry = root, capable = true, failInit = false} = {}) {
         return send({id, error: {code: -1}});
       }
       send({id, result: {hostContext: {theme: 'dark'}, protocolVersion: '2026-01-26',
-        hostCapabilities: capable ? {message: {text: {}}} : {}}});
+        hostCapabilities: capable ? {message: {text: {}},
+          experimental: extended ? {'openai/message': {}} : {}} : {}}});
     } else if (method === 'ui/notifications/initialized') {
       send({method:'ui/notifications/tool-input', params: {arguments: {}}});
       send({method:'ui/notifications/tool-result', params: {_meta: {root: entry}}});
@@ -165,6 +166,15 @@ test('notify only on explicit call with message capability, accept no silent den
   await tick();
   host.answer({isError:true});
   await assert.rejects(failed);
+});
+
+test('extended messages explicitly send to the active conversation', async () => {
+  const host = setup({extended:true});
+  const sent = host.notify('空闲测试');
+  await tick();
+  assert.deepEqual(host.sent.at(-1).params._meta, {'openai/message':{target:'active',send:true}});
+  host.answer({});
+  await sent;
 });
 
 test('a different or missing host binding cannot receive queued notifications', async () => {

@@ -72,6 +72,26 @@ class PanelRecovery(unittest.TestCase):
         self.assertEqual(item["notification"]["state"], "sending")
         self.assertEqual(item["state"], "queued")
 
+    @patch.object(overview, "idle_status")
+    def test_idle_dispatch_rechecks_binding_and_turn(self, status):
+        self.submit()
+        panel, prior = overview.Panel(self.root), uid()
+        self.assertEqual(panel.dispatch("idle")[0], 403)
+        self.assertEqual(panel.dispatch("idle?project=" + self.past, bound=True)[0], 404)
+        status.assert_not_called()
+        status.return_value = {"state": "busy"}
+        self.assertEqual(panel.dispatch("idle", bound=True), (200, {"state": "busy"}))
+        for path, body in (("probe", dict(id=uid())), ("wake/" + self.child,
+                           dict(requestId=self.req, attempt=uid(), state="sending"))):
+            body["idleTurn"] = prior
+            for state in ({"state": "busy"}, {"state": "hold"}, {"state": "idle", "turn": uid()}):
+                status.return_value = state
+                self.assertEqual(panel.dispatch(path, body, writing=True, bound=True)[0], 409)
+            status.return_value = {"state": "idle", "turn": prior}
+            self.assertIn(panel.dispatch(path, body, writing=True, bound=True)[0], (200, 201))
+        self.assertEqual(wake.probe(self.root)["idleTurn"], prior)
+        self.assertEqual(wake.views(self.root, self.child)[self.req]["state"], "sending")
+
     def test_pause_and_new_turn_block_notification_before_sending(self):
         self.submit()
         panel = overview.Panel(self.root)

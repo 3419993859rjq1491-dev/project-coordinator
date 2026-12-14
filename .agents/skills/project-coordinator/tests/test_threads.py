@@ -27,6 +27,37 @@ def turn(n, **fields):
             "items": [reply(str(n), id=f"msg-{n}")], **fields}
 
 
+class IdleTests(unittest.TestCase):
+    def setUp(self):
+        service = patch.object(threads, "_server")
+        self.call = service.start().return_value.__enter__.return_value
+        self.addCleanup(service.stop)
+
+    def test_idle_requires_definite_normal_completion(self):
+        for state, end, expected in [
+            ("completed", 115, "idle"), ("completed", None, "hold"),
+            ("failed", 115, "hold"), ("interrupted", 115, "hold"),
+            ("interrupted", None, "busy"), ("inProgress", None, "busy"),
+        ]:
+            self.call.return_value = {"data": [turn(1, status=state, completedAt=end)]}
+            result = threads.idle_status("root")
+            self.assertEqual(result["state"], expected)
+            self.assertEqual(result.get("turn"), "1" if expected == "idle" else None)
+        self.call.return_value = {"data": []}
+        self.assertEqual(threads.idle_status("root"), {"state": "hold"})
+
+    def test_proof_requires_adjacent_turn_and_first_user_message(self):
+        msg = dict(type="userMessage", content=[dict(type="text", text="项目总管唤醒测试（主对话 root，测试编号 abc）。")])
+        old = turn(1, status="completed", completedAt=101)
+        current = turn(2, items=[msg])
+        self.call.return_value = {"data": [current, old]}
+        self.assertTrue(threads.probe_started_turn("root", "1", "abc"))
+        self.assertFalse(threads.probe_started_turn("root", "2", "abc"))
+        self.assertFalse(threads.probe_started_turn("root", "1", "other"))
+        current["items"].insert(0, dict(type="userMessage", content=[]))
+        self.assertFalse(threads.probe_started_turn("root", "1", "abc"))
+
+
 class HistoryTests(unittest.TestCase):
     def setUp(self):
         self.rows = [child()]

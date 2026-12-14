@@ -45,6 +45,9 @@ class WakeTests(unittest.TestCase):
         return wake.views(self.root, self.child)[self.request]["state"]
 
     def test_read_does_not_create_or_migrate(self):
+        with patch.object(wake.threads, "idle_status", return_value={"state": "busy"}) as read:
+            self.assertEqual(self.cli(self.root, "idle"), {"state": "busy"})
+            read.assert_called_once_with(self.root)
         self.assertIsNone(wake.probe(self.root))
         self.assertEqual(wake.views(self.root, self.child), {})
         self.assertFalse(self.folder.exists())
@@ -174,6 +177,21 @@ class WakeTests(unittest.TestCase):
         with patch.dict(os.environ, CODEX_THREAD_ID=actor), redirect_stderr(StringIO()), redirect_stdout(out):
             wake.main(args)
         return json.loads(out.getvalue())
+
+    def test_idle_probe_only_asserts_startup_for_matching_initial_message(self):
+        for condition in (True, False, RuntimeError("offline")):
+            previous, probe = uid(), uid()
+            wake.start_probe(self.root, probe, idle_turn=previous)
+            with self.assertRaises(inbox.Conflict):
+                wake.start_probe(self.root, uid(), idle_turn=previous)
+            with patch.object(wake.threads, "probe_started_turn", side_effect=[condition]) as check:
+                result = self.cli(self.root, "confirm", probe)
+                self.assertEqual(result, self.cli(self.root, "confirm", probe))
+                check.assert_called_once_with(self.root, previous, probe)
+            self.assertEqual(result["state"], "confirmed")
+            self.assertIs(result["newTurn"], condition is True)
+            self.assertEqual(self.cli(self.root, "status"), result)
+            self.assertIsNone(wake.probe(self.child))
 
     def test_probe_expiry_and_cli_identity(self):
         first, second = uid(), uid()
