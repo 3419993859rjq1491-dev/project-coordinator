@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -333,15 +334,35 @@ def launch(state):
     raise RuntimeError("无法启动本机概览")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--list", action="store_true", help="列出当前主对话的子任务，不启动面板")
     parser.add_argument("--projects", action="store_true", help="列出本工作区的其他主对话记录")
     parser.add_argument("--project", type=UUID, help="与 --list 配合只读查看指定历史记录")
     parser.add_argument("--thread", type=UUID, help="在右侧直接打开指定子对话")
-    args = parser.parse_args()
-    root = str(UUID(os.environ["CODEX_THREAD_ID"]))
+    parser.add_argument("--handover", type=UUID, help="预览从指定历史主对话接续的资料")
+    parser.add_argument("--conclusion", type=UUID, action="append", default=[],
+                        help="随资料带入指定历史子任务保存的验收结论，可重复")
+    parser.add_argument("--confirm", metavar="TOKEN", help="确认与该预览编号相符的接续操作")
+    args = parser.parse_args(argv)
+    try:
+        root = str(UUID(os.environ["CODEX_THREAD_ID"]))
+    except (ValueError, KeyError):
+        parser.error("请在项目总管主对话中运行。")
+    if args.handover:
+        if args.projects or args.list or args.project or args.serve or args.thread:
+            parser.error("--handover 不能与查看或启动面板的选项混用。")
+        try:
+            result = records.handover(root, str(args.handover), map(str, args.conclusion), args.confirm)
+        except records.Conflict as exc:
+            parser.error(str(exc))
+        except (OSError, RecursionError, ValueError, sqlite3.Error):
+            parser.error("无法接续。请核对项目来源、验收结论和资料格式，避免循环引用或超出长度限制。")
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    if args.conclusion or args.confirm is not None:
+        parser.error("--conclusion 和 --confirm 仅用于 --handover。")
     if args.projects:
         print(json.dumps(records.catalog(root), ensure_ascii=False))
         sys.exit()
@@ -370,3 +391,7 @@ if __name__ == "__main__":
         print(launch(state) + "#thread/" + str(args.thread))
     else:
         print(launch(state))
+
+
+if __name__ == "__main__":
+    main()

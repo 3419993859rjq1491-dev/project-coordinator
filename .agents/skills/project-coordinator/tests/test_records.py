@@ -1,5 +1,9 @@
 """Run with python -B -m unittest discover -s tests from the skill folder."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -57,6 +61,108 @@ class ProjectRecords(unittest.TestCase):
             records.change(self.root, dict(root=self.root, version="", action="context",
                                            fields=dict(self.fields, notes=[])), self.reader)
         self.assertEqual(records.read(self.root)[1], version)
+        self.assertFalse(list(self.folder.glob("*.tmp")))
+
+    def cli(self, *args):
+        output = StringIO()
+        with patch.dict(os.environ, CODEX_THREAD_ID=self.root), redirect_stdout(output), redirect_stderr(StringIO()):
+            overview.main(list(args))
+        return json.loads(output.getvalue())
+
+    def test_handover_preview_and_confirm_only_selected_conclusions(self):
+        other = str(uuid4())
+        old, _ = records.read(self.prev)
+        old.update(name="旧项目", notes=["注意时间", "旧约定"], suggestions=["旧建议"],
+                   files=[dict(name="旧称", path="说明.md"), dict(name="A", path="a.md")])
+        old["threads"][other] = dict(state="accepted", summary="不应带入")
+        self.previous.write_text(json.dumps(old), encoding="utf-8")
+        target = records.record_path(self.root)
+        current_tasks = {other: dict(title="现有任务")}
+        target.write_text(json.dumps(dict(self.fields, previous="", threads=current_tasks)), encoding="utf-8")
+        before = {p: p.read_bytes() for p in self.folder.iterdir()}
+        args = ["--handover", self.prev, "--conclusion", self.child]
+        preview = self.cli(*args)
+        self.assertFalse(preview["applied"])
+        self.assertEqual({p: p.read_bytes() for p in self.folder.iterdir()}, before)
+        self.assertNotIn("不应带入", str(preview))
+        self.assertNotIn("原结论", str(self.cli("--handover", self.prev)))
+        fields = preview["fields"]
+        self.assertEqual(fields["name"], "接续")
+        self.assertEqual(fields["focus"], "新目标\n旧目标")
+        self.assertEqual(fields["notes"][:2], ["注意时间", "旧约定"])
+        self.assertEqual(fields["suggestions"], ["检查时区", "旧建议"])
+        self.assertEqual([f["name"] for f in fields["files"]], ["文档", "A"])
+        for marker in ("需复核", self.prev, self.child, "原结论"):
+            self.assertIn(marker, fields["notes"][-1])
+        applied = self.cli(*args, "--confirm", preview["token"])
+        self.assertTrue(applied["applied"])
+        self.assertEqual(records.read(self.root), (dict(fields, threads=current_tasks), applied["version"]))
+        self.assertEqual(self.previous.read_bytes(), before[self.previous])
+        self.assertEqual(self.cli(*args)["fields"], fields)
+        self.reader.assert_not_called()
+
+    def test_confirmation_checks_both_versions_and_selection(self):
+        args = ["--handover", self.prev]
+        token = self.cli(*args)["token"]
+        with self.assertRaises(SystemExit):
+            self.cli(*args, "--conclusion", self.child, "--confirm", token)
+        self.previous.write_bytes(self.previous.read_bytes() + b" ")
+        with self.assertRaises(SystemExit):
+            self.cli(*args, "--confirm", token)
+        self.assertFalse(records.record_path(self.root).exists())
+        preview = self.cli(*args)
+        self.save("context", fields=self.fields)
+        before = records.read(self.root)
+        with self.assertRaises(SystemExit):
+            self.cli(*args, "--confirm", preview["token"])
+        self.assertEqual(records.read(self.root), before)
+
+    def test_stale_panel_handover_rejected_even_for_same_source(self):
+        version = self.save("context", fields=self.fields)
+        payload = dict(root=self.root, version=version, action="handover",
+                       fields=self.fields, sourceVersion=records.read(self.prev)[1])
+        self.previous.write_text("{}", encoding="utf-8")
+        panel = overview.Panel(self.root)
+        self.assertEqual(panel.dispatch("record", payload, writing=True)[0], 409)
+        self.assertEqual(records.read(self.root)[1], version)
+        payload.pop("sourceVersion")
+        self.assertEqual(panel.dispatch("record", payload, writing=True)[0], 400)
+
+    def test_invalid_handover_never_launches_panel_or_writes(self):
+        self.previous.write_text(json.dumps({"threads": {
+            self.child: dict(state="review", summary="未验收")}}), encoding="utf-8")
+        with patch.object(overview, "launch") as launch:
+            for args in (["--confirm", "abc"], ["--conclusion", self.child],
+                         ["--handover", self.root], ["--handover", str(uuid4())],
+                         ["--handover", self.prev, "--list"],
+                         ["--handover", self.prev, "--conclusion", self.child]):
+                with self.subTest(args=args), self.assertRaises(SystemExit):
+                    self.cli(*args)
+            launch.assert_not_called()
+        self.assertFalse(records.record_path(self.root).exists())
+
+    def test_rejects_cycles_and_concurrent_opposing_links(self):
+        target = records.record_path(self.root)
+        target.write_text("{}", encoding="utf-8")
+        ancestor = str(uuid4())
+        records.record_path(ancestor).write_text(json.dumps({"previous": self.root}), encoding="utf-8")
+        self.previous.write_text(json.dumps({"previous": ancestor}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            records.handover(self.root, self.prev)
+        with self.assertRaises(ValueError):
+            self.save("context", fields=self.fields)
+        self.previous.write_text("{}", encoding="utf-8")
+        previews = [records.handover(a, b) for a, b in ((self.root, self.prev), (self.prev, self.root))]
+
+        def attempt(body):
+            try:
+                records.change(body["root"], dict(body, action="handover"), None)
+                return True
+            except (records.Conflict, ValueError):
+                return False
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(attempt, previews)), 1)
         self.assertFalse(list(self.folder.glob("*.tmp")))
 
     def test_reopen_and_same_second_new_turn(self):

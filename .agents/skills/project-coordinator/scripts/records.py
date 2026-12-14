@@ -1,9 +1,11 @@
 """Local project notes. Each native coordinator owns one independent record."""
 
+from contextlib import closing
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 from uuid import UUID
 
@@ -65,10 +67,23 @@ def _lines(values):
     return [line for v in values if (line := _text(v, 2000))]
 
 
-def update_context(data, fields, root):
-    if set(fields) != {"name", "focus", "notes", "files", "suggestions", "previous"}:
-        raise ValueError
-    items = fields["files"]
+def _check_previous(root, previous, source_version=None):
+    """Follow just the selected chain, including when restoring an old ancestor."""
+    seen = {root}
+    current = previous
+    while current != "":
+        if not isinstance(current, str) or current in seen:
+            raise ValueError("项目来源不能循环引用。")
+        seen.add(current)
+        record, version = read(current)
+        if current == previous and source_version is not None and version != source_version:
+            raise Conflict("历史资料已更新，请重新预览。")
+        if not version:
+            raise ValueError("未找到项目来源记录。")
+        current = record.get("previous", "")
+
+
+def _files(items):
     if not isinstance(items, list) or len(items) > 100:
         raise ValueError
     files = []
@@ -79,23 +94,82 @@ def update_context(data, fields, root):
         if not path:
             raise ValueError
         files.append({"name": _text(item["name"], 256) or Path(path).name, "path": path})
+    return files
+
+
+def update_context(data, fields, root):
+    if set(fields) != {"name", "focus", "notes", "files", "suggestions", "previous"}:
+        raise ValueError
     previous = fields["previous"]
-    if previous != data.get("previous", "") and previous != "":
-        if previous == root or not read(previous)[1]:
-            raise ValueError
+    if previous != data.get("previous", ""):
+        _check_previous(root, previous)
     data.update(name=_text(fields["name"], 100), focus=_text(fields["focus"], 3000),
                 notes=_lines(fields["notes"]), suggestions=_lines(fields["suggestions"]),
-                files=files, previous=previous)
+                files=_files(fields["files"]), previous=previous)
+
+
+def handover(root, source, conclusions=(), confirm=None):
+    """Preview or confirm a merger of local context. Never adopt a historical task."""
+    base, version = read(root)
+    old, source_version = read(source)
+    if not source_version or root == source:
+        raise ValueError("请指定其他主对话的已有记录。")
+
+    def merged(key):
+        return list(dict.fromkeys(_lines(base.get(key, [])) + _lines(old.get(key, []))))
+
+    notes = merged("notes")
+    for child in dict.fromkeys(conclusions):
+        if not isinstance(child, str) or str(UUID(child)) != child:
+            raise ValueError
+        task = old.get("threads", {}).get(child)
+        if not isinstance(task, dict) or task.get("state") != "accepted" or not task.get("summary"):
+            raise ValueError("只能选取指定历史项目中已保存的验收结论。")
+        summary = " ".join(_text(task["summary"], 2000).splitlines())
+        if not summary:
+            raise ValueError("历史验收结论为空。")
+        note = f"历史验收摘要（仅旧记录，需复核）主对话 {source}，子任务 {child} · {summary}"
+        if note not in notes:
+            notes.append(note)
+    files = {}
+    for project in (base, old):
+        for item in _files(project.get("files", [])):
+            files.setdefault(item["path"], item)
+    goals = _text(base.get("focus", ""), 3000).splitlines()
+    for line in _text(old.get("focus", ""), 3000).splitlines():
+        if line.strip() and line not in goals:
+            goals.append(line)
+    fields = {}
+    update_context(fields, dict(name=base.get("name") or old.get("name", ""),
+                               focus="\n".join(goals), previous=source, notes=notes,
+                               suggestions=merged("suggestions"), files=list(files.values())), root)
+    preview = dict(root=root, version=version, source=source, sourceVersion=source_version, fields=fields)
+    token = sha256(json.dumps(preview, sort_keys=True).encode()).hexdigest()
+    if confirm is None:
+        return dict(preview, token=token, applied=False)
+    if confirm != token:
+        raise Conflict("资料或所选结论已变化，请重新预览。")
+    result = change(root, dict(preview, action="handover"), None)
+    return dict(root=root, source=source, applied=True, version=result)
 
 
 def change(root, body, get_threads):
-    """Caller serializes writes. Recheck the revision after reading native status."""
+    """Recheck participating records immediately before replacing the target."""
     data, version = read(root)
     if not isinstance(body, dict) or body.get("root") != root:
         raise ValueError
     if body.get("version") != version:
         raise Conflict("项目资料已更新，请刷新后再试。")
-    if body.get("action") == "context" and isinstance(body.get("fields"), dict):
+    source_version = None
+    previous = ""
+    if body.get("action") in ("context", "handover") and isinstance(body.get("fields"), dict):
+        previous = body["fields"].get("previous")
+        if body["action"] == "handover":
+            source_version = body.get("sourceVersion")
+            if not previous or not isinstance(source_version, str) or not source_version:
+                raise ValueError
+        elif previous == data.get("previous", ""):
+            previous = ""
         update_context(data, body["fields"], root)
     elif body.get("action") in ("resolve", "reopen"):
         task = next((t for t in get_threads(root) if t["id"] == body.get("id")), None)
@@ -116,9 +190,14 @@ def change(root, body, get_threads):
     try:
         with fp:
             fp.write(raw)
-        if read(root)[1] != version:
-            raise Conflict("项目资料已更新，请刷新后再试。")
-        os.replace(tmp, record_path(root))
+        # The sidebar, CLI and web panel can run in different processes. Serialize
+        # only the final checks and replacement, including opposing A -> B / B -> A.
+        with closing(sqlite3.connect(DIRECTORY / "records.sqlite3")) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            if read(root)[1] != version:
+                raise Conflict("项目资料已更新，请刷新后再试。")
+            _check_previous(root, previous, source_version)
+            os.replace(tmp, record_path(root))
     finally:
         tmp.unlink(missing_ok=True)
     return sha256(raw).hexdigest()
