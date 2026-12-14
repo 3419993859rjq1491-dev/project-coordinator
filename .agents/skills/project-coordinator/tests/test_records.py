@@ -101,6 +101,43 @@ class ProjectRecords(unittest.TestCase):
         self.assertEqual(self.cli(*args)["fields"], fields)
         self.reader.assert_not_called()
 
+    def test_handover_only_conclusions_preserves_edits_without_trial_context(self):
+        old, _ = records.read(self.prev)
+        old.update(name="试验项目", notes=["旧授权"], suggestions=["发布"],
+                   files=[dict(name="试验仓库", path="trial")])
+        self.previous.write_text(json.dumps(old), encoding="utf-8")
+        base = dict(self.fields, previous="", threads={str(uuid4()): dict(title="进行中")})
+        base["files"].append(dict(name="第二个名称", path="说明.md"))
+        records.record_path(self.root).write_text(json.dumps(base), encoding="utf-8")
+        args = ["--handover", self.prev, "--include", "none", "--conclusion", self.child]
+        preview = self.cli(*args)
+        for marker in ("试验项目", "旧授权", "旧目标", "发布", "试验仓库"):
+            self.assertNotIn(marker, str(preview))
+        # Even with an existing name, a different selection needs a fresh preview.
+        different = [*args[:3], "name", *args[4:]]
+        self.assertEqual(self.cli(*different)["fields"], preview["fields"])
+        with self.assertRaises(SystemExit):
+            self.cli(*different, "--confirm", preview["token"])
+        self.assertEqual(records.read(self.root)[0], base)
+        self.cli(*args, "--confirm", preview["token"])
+        saved, _ = records.read(self.root)
+        self.assertIn("原结论", saved["notes"].pop())
+        self.assertEqual(saved, dict(base, previous=self.prev))
+        # Dropping the conclusion also changes the selection after deduplication.
+        token = self.cli(*args)["token"]
+        with self.assertRaises(SystemExit):
+            self.cli(*args[:4], "--confirm", token)
+
+    def test_handover_selected_groups_only(self):
+        old = dict(self.fields, previous="")
+        self.previous.write_text(json.dumps(old), encoding="utf-8")
+        args = ["--handover", self.prev, "--include", "files", "--include", "focus"]
+        preview = self.cli(*args)
+        self.assertEqual(preview["fields"], dict(name="", focus=old["focus"], notes=[],
+                         suggestions=[], files=old["files"], previous=self.prev))
+        self.cli(*args, "--confirm", preview["token"])
+        self.assertEqual(records.read(self.root)[0], preview["fields"])
+
     def test_confirmation_checks_both_versions_and_selection(self):
         args = ["--handover", self.prev]
         token = self.cli(*args)["token"]
@@ -132,7 +169,9 @@ class ProjectRecords(unittest.TestCase):
         self.previous.write_text(json.dumps({"threads": {
             self.child: dict(state="review", summary="未验收")}}), encoding="utf-8")
         with patch.object(overview, "launch") as launch:
-            for args in (["--confirm", "abc"], ["--conclusion", self.child],
+            for args in (["--confirm", "abc"], ["--conclusion", self.child], ["--include", "none"],
+                         ["--handover", self.prev, "--include", "none", "--include", "focus"],
+                         ["--handover", self.prev, "--include", "threads"],
                          ["--handover", self.root], ["--handover", str(uuid4())],
                          ["--handover", self.prev, "--list"],
                          ["--handover", self.prev, "--conclusion", self.child]):
