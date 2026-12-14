@@ -24,7 +24,7 @@ import team
 import wake
 import workspaces
 from chat import Chat, ChatError, validate
-from threads import PROJECT, read_conversation, read_threads
+from threads import PROJECT, idle_status, read_conversation, read_threads
 
 PAGE = Path(__file__).resolve().parents[1] / "assets" / "overview.html"
 
@@ -92,6 +92,7 @@ def snapshot(root, selected=None, *, include_catalog=False):
             "threads": threads, "team": board, "synced": int(time.time()),
             "progress": None if historical else progress.latest(root),
             "recovery": followups, "probe": None if historical else wake.probe(root),
+            "idleWake": not historical,
             "focus": context.get("focus", ""), "notes": context.get("notes", []),
             "files": context.get("files", [])}
 
@@ -127,8 +128,10 @@ class Panel:
         try:
             route, _, query = path.partition("?")
             kind, _, tid = route.partition("/")
-            if kind in ("probe", "wake") and not bound:
+            if kind in ("probe", "wake", "idle") and not bound:
                 return 403, {"error": "仅支持已绑定主对话的原生侧栏。"}
+            if path == "idle" and not writing:
+                return 200, idle_status(self.root)
             if kind in ("request", "cancel", "thread", "chat", "wake"):
                 if str(UUID(tid)) != tid or tid == self.root:
                     raise ValueError
@@ -154,10 +157,21 @@ class Panel:
             return 503, {"error": "无法确认操作结果，请刷新后核对。"}
 
     def write(self, kind, tid, payload):
+        idle_turn = None
+        if "idleTurn" in payload and kind in ("probe", "wake"):
+            payload = payload.copy()
+            idle_turn = inbox._identifier(payload.pop("idleTurn"))
+            if kind == "wake" and payload.get("state") != "sending":
+                raise ValueError
+        def check_idle():
+            if idle_turn and idle_status(self.root) != {"state": "idle", "turn": idle_turn}:
+                raise inbox.Conflict("主对话轮次已变化，请重新核对。")
+
         if kind == "probe":
             if set(payload) != {"id"}:
                 raise ValueError
-            test = wake.start_probe(self.root, payload["id"])
+            check_idle()
+            test = wake.start_probe(self.root, payload["id"], idle_turn=idle_turn)
             self.cache = {}
             return 201, test
         if kind == "wake":
@@ -172,6 +186,7 @@ class Panel:
                              if i["id"] == payload["requestId"]), None)
                 if not item or item["turnId"] != task["lastTurnId"] or task["status"] == "paused":
                     raise inbox.Conflict("原任务已变化或暂停，请先在主对话核查。")
+                check_idle()
                 return 200, wake.begin(*key)
             return 200, wake.finish(*key, payload["state"])
         if kind == "record":

@@ -3,7 +3,7 @@ const coordinatorBridge = (() => {
   const host = window.parent;
   const inflight = new Map();
   let sequence = 0, handshake, entryReady, project = '', picker, closed = false, messaging = false;
-  let boundRoot = '';
+  let boundRoot = '', extendedMessage = false;
   const validId = id => typeof id === 'string' &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
   const post = message => host.postMessage({jsonrpc: '2.0', ...message}, '*');
@@ -125,6 +125,7 @@ const coordinatorBridge = (() => {
     context(hello?.hostContext);
     const capability = hello?.hostCapabilities?.message;
     messaging = !!capability && capability.text !== false;
+    extendedMessage = !!hello?.hostCapabilities?.experimental?.['openai/message'];
     // Some hosts don't send an entrypoint result. Fall back to explicit choice.
     const entry = new Promise(resolve => { entryReady = resolve; });
     post({method: 'ui/notifications/initialized', params: {}});
@@ -147,9 +148,9 @@ const coordinatorBridge = (() => {
     if (typeof text !== 'string' || !text.trim()) throw Error('请先输入消息。');
     await ready();
     if (!canNotify(root)) throw Error('无法确认消息会发到当前主对话。');
-    const result = await request('ui/message', {
-      role: 'user', content: [{type: 'text', text}],
-    }, 30000);
+    const params = {role: 'user', content: [{type: 'text', text}]};
+    if (extendedMessage) params._meta = {'openai/message': {target: 'active', send: true}};
+    const result = await request('ui/message', params, 30000);
     if (!result || result.isError || result.error || result.accepted === false || result.success === false) {
       throw Error('主对话未接收通知。');
     }

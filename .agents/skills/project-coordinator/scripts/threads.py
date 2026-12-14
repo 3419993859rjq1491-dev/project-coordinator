@@ -126,6 +126,38 @@ def latest_turn(call, thread_id):
     return turn, can_reply
 
 
+def idle_status(root):
+    """A separate app-server may see an unfinished desktop turn as interrupted."""
+    with _server() as call:
+        turn, ended = latest_turn(call, root)
+    if turn.get("threadId", root) == root and turn.get("id"):
+        if ended and turn.get("status") == "completed":
+            return {"state": "idle", "turn": turn["id"]}
+        if (turn.get("status") in ("inProgress", "interrupted")
+                and turn.get("startedAt") and turn.get("completedAt") is None):
+            return {"state": "busy"}
+    return {"state": "hold"}
+
+
+def probe_started_turn(root, prior, probe_id):
+    """Look for an adjacent turn started by this probe, never expose chat text."""
+    with _server() as call:
+        turns = call("thread/turns/list", {
+            "threadId": root, "limit": 2, "sortDirection": "desc", "itemsView": "full",
+        })["data"]
+    if len(turns) != 2:
+        return False
+    current, previous = turns
+    if (previous.get("id") != prior or previous.get("status") != "completed"
+            or not previous.get("completedAt") or not current.get("id")
+            or current["id"] == prior or any(t.get("threadId", root) != root for t in turns)):
+        return False
+    first = next((i for i in current.get("items", []) if i.get("type") == "userMessage"), {})
+    prefix = f"项目总管唤醒测试（主对话 {root}，测试编号 {probe_id}）"
+    return any(c.get("type") == "text" and str(c.get("text")).startswith(prefix)
+               for c in first.get("content", []))
+
+
 def _summary(call, row, info):
     turn, can_reply = latest_turn(call, row["id"])
     texts = [message["text"].strip() for message in _public_replies(row, turn)]

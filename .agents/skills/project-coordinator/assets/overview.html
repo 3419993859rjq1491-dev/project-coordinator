@@ -79,7 +79,8 @@ main:not(:has(#tasks[aria-pressed=true])) #taskTools{display:none}
 #matches{white-space:nowrap;font-size:11px}
 .group{margin:12px 0 2px;border-radius:6px;gap:5px;padding:3px 5px 3px 0;font-weight:600}
 #teamBoard{margin:14px 0 18px}
-#wakeTest{display:flex;align-items:center;gap:9px;justify-content:space-between;margin:10px 0;line-height:1.55}
+#wakeTest{display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:space-between;margin:10px 0;line-height:1.55}
+#wakeTest span{flex:1 1 140px}
 #wakeTest .action{flex:none}
 #recoveryList{border-left:2px solid var(--warn);padding-left:10px;margin:12px 0}
 #recoveryList h2{color:var(--warn);margin:0 0 6px}
@@ -380,6 +381,7 @@ function stopPolling(){clearTimeout(chatTimer);chatRequest?.abort()}
 const folded=new Set();
 function current(){return data?.threads.find(t=>t.id===selected)}
 function select(id,page='tasks'){
+  stopIdleWait();
   if(selected)positions.set(selected,nearEnd($('content'))?null:$('content').scrollTop);
   stopPolling();
   const leaving=selected;
@@ -629,6 +631,47 @@ async function saveSignal(path,body){
   if(!res.ok)throw Error(value.error||'保存状态失败，请刷新核对。');
   return value;
 }
+// Arm one explicit, short-lived action. Refreshes cannot arm or replay it.
+let idleWait=null,idleError=null;
+function stopIdleWait(problem=''){
+  if(!idleWait)return;
+  clearTimeout(idleWait.timer);
+  idleError=problem?{key:idleWait.key,problem}:null;
+  idleWait=null;
+}
+function idleButton(key,label,deliver){
+  const armed=idleWait?.key===key;
+  const control=button('action',armed?'取消等待':label,()=>{
+    if(armed){stopIdleWait();render();return}
+    if(idleWait||!canNotifyHere()||document.hidden)return;
+    const job=idleWait={key,root:data.root,expires:Date.now()+600000};
+    idleError=null;
+    render();
+    async function check(){
+      if(idleWait!==job)return;
+      try{
+        const res=await panelRequest('idle',{cache:'no-store',signal:AbortSignal.timeout(12000)});
+        if(!res.ok)throw Error();
+        const status=await res.json();
+        if(idleWait!==job)return;
+        if(document.hidden||job.root!==data.root||!canNotifyHere())throw Error();
+        if(Date.now()>=job.expires){
+          stopIdleWait('等待已超时，未发送。');render();return;
+        }
+        if(status.state==='busy'){job.timer=setTimeout(check,5000);return}
+        if(status.state!=='idle'||!status.turn)throw Error();
+        stopIdleWait();
+        void deliver(status.turn);
+      }catch{
+        if(idleWait===job){stopIdleWait('无法确认主对话空闲，未发送。');render()}
+      }
+    }
+    void check();
+  });
+  control.disabled=!!idleWait&&!armed;
+  control.title='仅在此页可见时等待，最多 10 分钟。确认主对话上一轮已完成后通知一次。';
+  return control;
+}
 let testing=false,probeProblem='';
 function wakeTest(view){
   if(!canNotifyHere())return;
@@ -639,17 +682,19 @@ function wakeTest(view){
   }
   const probe=data.probe;
   let hint='仅验证主对话能否收到消息，不派工。';
-  if(probe?.state==='confirmed')hint='总管已确认 · '+when(probe.confirmed);
+  if(probe?.state==='confirmed')hint=(probe.newTurn?'已核对空闲后新轮次':
+    probe.idleTurn?'总管已确认，未核实新轮次':'总管已确认')+' · '+when(probe.confirmed);
   else if(probe?.state==='pending')hint='等待总管确认';
   else if(probe?.state==='expired')hint='10 分钟内未收到确认，可重新测试。';
   const pending=probe?.state==='pending'&&!probeProblem;
-  const test=button('action','测试唤醒',async()=>{
+  async function sendTest(idleTurn){
     if(testing||!canNotifyHere())return;
     const root=data.root,id=crypto.randomUUID();
     testing=true;probeProblem='';test.disabled=true;
     try{
-      const saved=await saveSignal('probe',{id});
-      if(saved.id!==id||saved.state!=='pending'||root!==data.root||!canNotifyHere())
+      const saved=await saveSignal('probe',{id,idleTurn});
+      if(saved.id!==id||saved.state!=='pending'||root!==data.root||!canNotifyHere()||
+        (idleTurn&&(document.hidden||selected||tab!=='tasks')))
         throw Error('测试没有发送，请刷新核对主对话。');
       data.probe=saved;
       await notifyCoordinator('项目总管唤醒测试（主对话 '+root+'，测试编号 '+id+
@@ -659,12 +704,19 @@ function wakeTest(view){
       testing=false;
       if(root===data.root){render();void refresh(root,true)}
     }
-  });
-  test.disabled=testing||pending;
+  }
+  const test=button('action','测试唤醒',()=>sendTest());
+  test.disabled=testing||pending||!!idleWait;
   test.title='向本主对话发送一次只读测试，确认窗口为 10 分钟';
   const status=elem('span','',probe?.state==='confirmed'&&!testing?hint:probeProblem||hint);
   status.setAttribute('role','status');
-  box.append(status,test);view.append(box);
+  box.append(status,test);
+  if(data.idleWake&&!testing&&!pending){
+    if(idleWait)status.textContent='等待主对话完成 · 仅此页，最长 10 分钟';
+    else if(idleError?.key==='probe')status.textContent=idleError.problem;
+    box.append(idleButton('probe','空闲后测试',sendTest));
+  }
+  view.append(box);
 }
 const checks=new Map();
 function recoveryList(view){
@@ -713,19 +765,20 @@ function noticeLabel(item){
   return notified.get(item.id)||({sending:'正在通知…',sent:'已通知主对话',failed:'重试通知',
     stale:'重试通知'})[state]||'通知主对话';
 }
-async function wakeCoordinator(t,item){
+async function wakeCoordinator(t,item,idleTurn){
   const id=item.id;
   if(!canNotifyHere()||item.state!=='queued'||item.threadId!==t.id||
     !['通知主对话','重试通知'].includes(noticeLabel(item)))return;
   const root=data.root,attempt=crypto.randomUUID(),tracked='probe' in data;
-  const record=state=>saveSignal('wake/'+t.id,{requestId:id,attempt,state});
+  const record=state=>saveSignal('wake/'+t.id,{requestId:id,attempt,state,
+    idleTurn:state==='sending'?idleTurn:undefined});
   notified.set(id,'正在通知…');
   if(selected===t.id)updateSide(t.id);
   try{
     if(tracked)item.notification=await record('sending');
     let state='failed';
     try{
-      if(canNotifyHere()&&data.root===root){
+      if(canNotifyHere()&&data.root===root&&(!idleTurn||(!document.hidden&&selected===t.id))){
         await notifyCoordinator('请处理当前项目的追加要求 '+id+'（主对话 '+root+'，子任务 '+t.id+'）。请先核对收件箱和原委托，仅处理这条仍待接收的要求，优先由原代理领取并回执。',root);
         state='sent';
       }
@@ -766,7 +819,14 @@ function receipts(t,items){
       if(t.status==='paused'||t.lastTurnId!==item.turnId){
         card.append(elem('p','sub','原任务已暂停或换轮，请先在主对话核查。'));
       }else if(canNotifyHere()){
-        card.append(noticeButton(t,item));
+        const send=noticeButton(t,item);
+        card.append(send);
+        if(data.idleWake&&!send.disabled){
+          send.disabled=idleWait?.key===item.id;
+          card.append(idleButton(item.id,'空闲后通知',turn=>wakeCoordinator(t,item,turn)));
+          if(send.disabled)card.append(elem('p','sub','等待主对话完成 · 仅此页，最长 10 分钟'));
+          if(idleError?.key===item.id)card.append(elem('p','sub',idleError.problem));
+        }
         if(noticeLabel(item)==='重试通知')card.append(elem('p','sub',item.notification?.state==='stale'?
           '仍未领取。重试只发送提醒，不会重复登记要求。':'要求已保存，通知未确认。可重试或在主对话说“处理追加要求”。'));
       }
@@ -917,6 +977,8 @@ async function requestChat(id,options,route='chat'){
   return result;
 }
 function receive(id,result){
+  if(idleWait&&id===selected&&!result.requests?.some(x=>x.id===idleWait.key&&x.state==='queued'
+     &&!['sent','sending'].includes(x.notification?.state)))stopIdleWait();
   const state=chatFor(id),before=taskActivity(id);
   const task=activeData?.threads.find(t=>t.id===id);
   if(task)task.pending=(result.requests||[]).filter(x=>['queued','received','blocked'].includes(x.state)).length;
@@ -996,6 +1058,7 @@ async function submitRequest(t,body,route){
   }
 }
 async function cancelRequest(t,item,b){
+  if(idleWait?.key===item.id)stopIdleWait();
   b.disabled=true;
   await submitRequest(t,{requestId:item.id},'cancel');
 }
@@ -1272,7 +1335,7 @@ function render(entering=false){
   }
 }
 let syncing;
-$('project').onchange=()=>refresh($('project').value);
+$('project').onchange=()=>{stopIdleWait();refresh($('project').value)};
 async function refresh(target=data?.root,force=false){
   if(busy&&!force&&target===data?.root)return;
   syncing?.abort();
@@ -1286,6 +1349,7 @@ async function refresh(target=data?.root,force=false){
     if(req.signal.aborted)return;
     const switching=data&&data.root!==next.root,first=!data||switching;
     if(switching){
+      stopIdleWait();
       stopPolling();historyRequest?.abort();historyRequest=null;
       selected=null;adding=false;folded.clear();
       panelLocation(tab==='context'?'#context':'');
@@ -1322,7 +1386,13 @@ window.addEventListener('hashchange',()=>{
 });
 $('original').append(icon('open'));
 $('refresh').append(icon('refresh'));$('refresh').onclick=()=>refresh();
-document.addEventListener('visibilitychange',()=>{clearTimeout(timer);if(document.hidden)stopPolling();else refresh()});
+document.addEventListener('visibilitychange',()=>{
+  clearTimeout(timer);
+  if(document.hidden){
+    stopPolling();
+    if(idleWait){stopIdleWait('面板已隐藏，等待已取消。');render()}
+  }else refresh();
+});
 refresh();
 </script>
 </body>

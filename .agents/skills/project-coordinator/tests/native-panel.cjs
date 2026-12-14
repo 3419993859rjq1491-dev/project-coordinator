@@ -81,6 +81,11 @@ def history(project, task, cursor=None):
     return dict(id=task, messages=[dict(id=task, role='agent', text=tasks[task]+'的公开回复')],
                 nextCursor=None, hasEarlier=False)
 overview.read_threads, overview.read_conversation = threads, history
+idle_turn = str(uuid.uuid4())
+def idle_status(project):
+    assert project == root
+    return dict(state='idle', turn=idle_turn)
+overview.idle_status = idle_status
 with TemporaryDirectory() as tmp:
     records.DIRECTORY = Path(tmp).resolve()
     import progress
@@ -333,10 +338,15 @@ async function run(){
     });
     // Edge needs a site for the parent of a sandboxed srcdoc frame.
     await page.goto('https://host.invalid/');
+    let busyReads=0;
     await page.exposeFunction('forwardTool',async params=>{
       calls.push(params);
       assert.ok(['coordinator_read','coordinator_update'].includes(params.name));
       if(live)assert.equal(params.name,'coordinator_read','Live checks are read-only');
+      if(params.arguments.path==='idle'&&busyReads>0){
+        busyReads--;
+        return {_meta:{panel:{status:200,body:{state:'busy'}}}};
+      }
       const result=await server.call('tools/call',params);
       if(result.isError)errors.push(JSON.stringify(result.content));
       return result;
@@ -374,6 +384,7 @@ async function run(){
     assert.equal(await pausedCard.count(),1);
     assert.equal(await pausedCard.getByRole('button',{name:'通知总管核查'}).count(),0);
     assert.equal(await probe.isVisible(),!unbound);
+    assert.equal(await ui.getByRole('button',{name:'空闲后测试'}).isVisible(),!unbound);
     assert.equal(await notify.count(),unbound?0:1);
     assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
     await ui.locator('#project').selectOption(past);
@@ -480,7 +491,12 @@ async function run(){
     if(unbound){
       assert.equal(await ui.getByRole('button',{name:'通知主对话'}).count(),0);
     }else{
-      await click('通知主对话');
+      busyReads=1;
+      await click('空闲后通知');
+      await wait('取消等待');
+      await click('取消等待');
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+      await click('空闲后通知');
       await wait('已通知主对话');
       await checkNotice(1);
     }
@@ -529,6 +545,7 @@ async function run(){
     const updates=path=>calls.filter(c=>c.name==='coordinator_update'&&c.arguments.path===path)
       .map(c=>c.arguments.body);
     const wakes=updates('wake/'+second);
+    if(!unbound)assert.ok(wakes[0].idleTurn);
     assert.deepEqual(wakes.map(w=>w.state),unbound?[]:[
       'sending','sent','sending','sent','sending','failed','sending','sent']);
     for(let i=0;i<wakes.length;i+=2){
@@ -555,12 +572,16 @@ async function run(){
       await wait('首项');
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
 
-      await probe.click();
-      await wait('等待总管确认');
+      busyReads=1;
+      await click('空闲后测试');
+      await wait('取消等待');
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+      await ui.getByText('等待总管确认',{exact:true}).waitFor({timeout:12000});
       assert.ok(await probe.isDisabled());
       const tests=updates('probe');
       assert.equal(tests.length,1);
       assert.ok(tests[0].id);
+      assert.equal(tests[0].idleTurn,wakes[0].idleTurn);
       const prompts=await page.evaluate(()=>window.sentPrompts);
       assert.equal(prompts.length,1);
       const message=prompts[0].content[0].text;
