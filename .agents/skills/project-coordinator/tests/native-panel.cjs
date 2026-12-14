@@ -281,6 +281,10 @@ async function run(){
     await page.goto('https://host.invalid/');
     let busyReads=0,releaseProbe;
     const pendingWrite=new Promise(resolve=>{releaseProbe=resolve});
+    let delayNotice=false,releaseNotice,registered,finished;
+    const deferredNotice=new Promise(resolve=>{releaseNotice=resolve});
+    const registeredNotice=new Promise(resolve=>{registered=resolve});
+    const finishedNotice=new Promise(resolve=>{finished=resolve});
     await page.exposeFunction('forwardTool',async params=>{
       calls.push(params);
       assert.ok(['coordinator_read','coordinator_update'].includes(params.name));
@@ -291,6 +295,12 @@ async function run(){
       }
       const result=await server.call('tools/call',params);
       if(params.arguments.path==='probe')await pendingWrite;
+      if(delayNotice&&params.arguments.path==='wake/'+second){
+        if(params.arguments.body.state==='sending'){
+          registered();
+          await deferredNotice;
+        }else finished(params.arguments.body.state);
+      }
       if(result.isError)errors.push(JSON.stringify(result.content));
       return result;
     });
@@ -558,6 +568,30 @@ async function run(){
     if(!unbound)expected.push('cancel/'+second,'probe');
     assert.deepEqual(calls.filter(c=>c.name==='coordinator_update').map(c=>c.arguments.path)
       .filter(path=>path!=='wake/'+second),expected);
+    if(!unbound){
+      await switchTask(second);
+      await ui.locator('#requestMode').click();
+      await wake.uncheck();
+      await draft.fill('通知登记后立即撤回');
+      await draft.press('Enter');
+      const card=ui.locator('#sideChat .receipt').filter({hasText:'通知登记后立即撤回'});
+      delayNotice=true;
+      await card.getByRole('button',{name:'空闲后通知'}).click();
+      const deadline=async promise=>{
+        let timer;
+        try{
+          return await Promise.race([promise,new Promise((_,reject)=>{
+            timer=setTimeout(()=>reject(Error('Delayed wake missing')),6500);
+          })]);
+        }finally{clearTimeout(timer)}
+      };
+      await deadline(registeredNotice);
+      await card.getByRole('button',{name:'撤回'}).click();
+      await card.getByText('已撤回',{exact:true}).waitFor();
+      releaseNotice();
+      assert.equal(await deadline(finishedNotice),'failed');
+      assert.equal(await page.evaluate(()=>window.sentPrompts.length),2);
+    }
     // Verify persistence via a new independent round trip, outside UI state.
     const snapshot=await server.call('tools/call',{name:'coordinator_read',arguments:{path:'data',root}});
     assert.equal(snapshot._meta.panel.body.focus,'更改后的目标');

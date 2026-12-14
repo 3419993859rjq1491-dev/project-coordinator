@@ -655,7 +655,8 @@ function wakeTest(view){
     probe.idleTurn?'总管已确认，未核实新轮次':'总管已确认')+' · '+when(probe.confirmed);
   else if(probe?.state==='pending')hint='等待总管确认';
   else if(probe?.state==='expired')hint='10 分钟内未收到确认，可重新测试。';
-  const pending=probe?.state==='pending'&&!probeProblem;
+  const pending=probe?.state==='pending';
+  if(pending&&probeProblem)hint='发送结果未确认，10 分钟内未收到回执才可重试。';
   async function sendTest(idleTurn,page){
     if(testing||!canNotifyHere())return;
     const root=data.root,id=crypto.randomUUID();
@@ -678,7 +679,8 @@ function wakeTest(view){
   const test=button('action','测试唤醒',()=>sendTest());
   test.disabled=testing||pending||!!idleWait;
   test.title='向本主对话发送一次只读测试，确认窗口为 10 分钟';
-  const status=elem('span','',testing?'正在发送测试…':probeProblem||hint);
+  const status=elem('span','',testing?'正在发送测试…':
+    pending||probe?.state==='confirmed'?hint:probeProblem||hint);
   status.setAttribute('role','status');
   box.append(status,test);
   if(data.idleWake&&!testing&&!pending){
@@ -748,7 +750,14 @@ async function wakeCoordinator(t,item,idleTurn,page){
     if(tracked)item.notification=await record('sending');
     let state='failed';
     try{
-      if(canNotifyHere()&&data.root===root&&(!idleTurn||(!document.hidden&&page===idlePage))){
+      // A withdrawal or claim can race a delayed reservation response.
+      const queued=list=>list?.some(r=>r.id===id&&r.state==='queued'&&r.turnId===item.turnId);
+      if(tracked&&notified.has(id)){
+        const latest=await requestChat(t.id,{signal:AbortSignal.timeout(9000)});
+        if(!queued(latest.requests))return;
+      }
+      if(notified.has(id)&&queued(chatFor(t.id).value?.requests)&&canNotifyHere()&&
+          data.root===root&&(!idleTurn||(!document.hidden&&page===idlePage))){
         await notifyCoordinator('请处理当前项目的追加要求 '+id+'（主对话 '+root+'，子任务 '+t.id+'）。请先核对收件箱和原委托，仅处理这条仍待接收的要求，优先由原代理领取并回执。',root);
         state='sent';
       }
@@ -1023,6 +1032,7 @@ async function submitRequest(t,body,route){
 }
 async function cancelRequest(t,item,b){
   if(idleWait?.key===item.id)stopIdleWait();
+  notified.delete(item.id);
   b.disabled=true;
   await submitRequest(t,{requestId:item.id},'cancel');
 }
