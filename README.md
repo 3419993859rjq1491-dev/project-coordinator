@@ -50,7 +50,7 @@ python -B -X utf8 .agents/skills/project-coordinator/scripts/patrol.py
 
 持续调度时，总管在收到交付或验收结果后重新巡检。对可自动续办的 `resume` 或 `claim`，先带上同样的暂停参数运行 `patrol.py --reserve <token>`。只有登记成功才按 `reserved` 中的目标和轮次联系原生成员。并发巡检中同一派工只有一方能成功登记。状态或验收轮次推进后，下一步可以独立登记。只换轮却没有进展时会转为人工核查。
 
-派工记录保存在本机 `.coordinator/patrol.sqlite3`。若交接中断，先核对实际领取与交付。确认未送达或已允许重试后，用 `patrol.py --release <reservation>` 解除该次登记并重新巡检。登记不会代替领取，也不会启动进程。
+派工记录保存在本机 `.coordinator/patrol.sqlite3`。若交接中断，先核对实际领取与交付。确认未送达或已允许重试后，用 `patrol.py --release <reservation>` 解除该次登记并重新巡检。登记会短暂调用 Codex 读取轮次，不代替成员领取，也不会启动代理或常驻服务。
 
 ## 在对话侧栏打开
 
