@@ -118,6 +118,8 @@ class Sidebar:
         if method == "resources/read":
             if params.get("uri") != URI:
                 raise ValueError
+            # "fullscreen" is the MCP mode for all OpenAI entrypoints. The
+            # thread entrypoint above selects the conversation's side panel.
             return {"contents": [{**RESOURCE, "text": component(),
                                   "_meta": {"openai/ui": {"availableDisplayModes": ["fullscreen"]},
                                             "ui": {"prefersBorder": False,

@@ -9,7 +9,8 @@
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark}}
 :root{--bg:light-dark(#fafafa,#1e1e1f);--surface:light-dark(#fff,#272729);--fg:light-dark(#202124,#f1f1f2);--sub:light-dark(#65666b,#ababaf);--line:light-dark(#e3e3e5,#39393b);--hover:light-dark(#ededee,#303032);--accent:light-dark(#262729,#f2f2f3);--green:light-dark(#26704a,#85cda5);--blue:light-dark(#2162b8,#85bcff);--warn:light-dark(#945910,#e8b167)}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.65 "Segoe UI","Microsoft YaHei UI",sans-serif}
+:root{--host-top:0px;--host-bottom:0px;--panel-height:calc(100dvh - var(--host-top) - var(--host-bottom));scroll-padding-block:var(--host-top) var(--host-bottom)}
+body{margin:0;padding-block:var(--host-top) var(--host-bottom);background:var(--bg);color:var(--fg);font:14px/1.65 "Segoe UI","Microsoft YaHei UI",sans-serif}
 main{margin:auto;max-width:660px;padding:0 clamp(12px,4vw,26px) 24px;overflow-wrap:anywhere}
 button,a{color:inherit;font:inherit;background:none;border:0;text-align:left;cursor:pointer;padding:0;text-decoration:none}
 button:enabled:hover,a:hover{background:var(--hover)}
@@ -37,7 +38,7 @@ h2{margin:24px 0 8px}
 .icon{width:30px;height:30px;flex:none;justify-content:center;border-radius:8px;color:var(--sub)}
 #sync{white-space:nowrap;font-size:11px;color:var(--sub);font-variant-numeric:tabular-nums}
 #status:empty{display:none}
-nav{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line);gap:5px;min-width:0;padding:8px 0}
+nav{position:sticky;top:var(--host-top);z-index:2;background:var(--bg);border-bottom:1px solid var(--line);gap:5px;min-width:0;padding:8px 0}
 .tab{gap:5px;color:var(--sub);font-size:12.5px;line-height:1.5;padding:6px 9px;position:relative;white-space:nowrap;border-radius:8px}
 .tab:hover,.tab[aria-pressed=true],.chat #quickSwitch{color:var(--fg);background:var(--hover)}
 .tab[aria-pressed=true],.chat #quickSwitch{font-weight:600}
@@ -57,7 +58,7 @@ nav{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid
 #more{position:relative}
 #more summary{list-style:none;cursor:pointer}
 #more summary:hover,#more[open] summary{background:var(--hover)}
-#morePanel{position:absolute;right:0;top:calc(100% + 3px);z-index:1;width:min(236px,90vw);background:var(--surface);border:1px solid var(--line);box-shadow:0 3px 12px #0001;border-radius:9px;padding:10px 12px}
+#morePanel{position:absolute;right:0;top:calc(100% + 3px);z-index:2;width:min(236px,90vw);max-height:calc(var(--panel-height) - 98px);overflow:auto;background:var(--surface);border:1px solid var(--line);box-shadow:0 3px 12px #0001;border-radius:9px;padding:10px 12px}
 #morePanel .shortcut{justify-content:space-between;flex-wrap:wrap;gap:0 8px;font-size:12.5px;margin-top:4px}
 #morePanel kbd{white-space:nowrap;color:var(--sub);font:12px Consolas,monospace}
 #original{font-size:12.5px;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--line)}
@@ -121,7 +122,7 @@ main:not(:has(#tasks[aria-pressed=true])) #taskTools{display:none}
 textarea.field{min-height:72px;max-height:35dvh;resize:vertical}
 button:disabled{cursor:default;opacity:.55}
 [hidden]{display:none!important}
-main.chat{display:flex;flex-direction:column;height:100dvh;padding-bottom:10px}
+main.chat{display:flex;flex-direction:column;height:var(--panel-height);padding-bottom:8px;container-type:size}
 .chat header{margin-top:6px}
 .chat header h1{font-size:15px;min-width:0}
 .ellipsis{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -130,7 +131,12 @@ main.chat{display:flex;flex-direction:column;height:100dvh;padding-bottom:10px}
 @media(max-width:375px){.chat #sync{display:none}}
 @media(max-width:310px){#sync{display:none}.tab{gap:3px;padding-inline:6px}#project{font-size:14px}.tab:not(#quickSwitch) svg{display:none}}
 @media(max-width:228px){nav{gap:1px}.tab{padding-inline:3px}#count{display:none}}
-.chat #content{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:2px 5px 14px;margin:0 -5px}
+.chat #content{flex:1;min-height:min(88px,20cqh);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:2px 5px 14px;margin:0 -5px}
+.chat #taskMeta{display:flow-root}
+@container (height > 600px){
+  .chat #taskMeta{position:sticky;top:0;background:var(--bg);max-height:50%;overflow:auto;scrollbar-width:thin}
+  .chat #content{scroll-padding-top:50%}
+}
 .chat :is(header,nav,footer){flex-shrink:0}
 .brief{margin:18px 0 20px auto;width:fit-content;max-width:91%;background:var(--hover);border-radius:15px 15px 4px 15px;padding:11px 14px;font-size:13.5px}
 .brief .sub{margin-bottom:3px}
@@ -189,7 +195,7 @@ textarea::placeholder{color:var(--sub)}
 .divider{border-top:1px solid var(--line);margin:22px 0 0}
 .callout{border-left:2px solid var(--line);padding-left:12px;margin:18px 0;font-size:13px}
 @media(pointer:coarse){.icon{height:38px;width:38px}.group{min-height:34px}}
-dialog{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:16px;width:min(94vw,510px);max-height:92dvh;padding:18px;overflow:auto}
+dialog{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:16px;width:min(94vw,510px);inset-block:var(--host-top) var(--host-bottom);max-height:min(92dvh,var(--panel-height));padding:18px;overflow:auto}
 dialog::backdrop{background:#17161155}
 dialog label{display:block;font-size:12.5px;color:var(--sub);margin:14px 0}
 dialog .field{display:block;width:100%;margin-top:5px;font-size:13px}
@@ -219,6 +225,24 @@ dialog .actions{justify-content:flex-end}
 .history-note .action{flex:none}
 .scopeText{white-space:pre-wrap}
 .feedback{color:var(--warn);font-size:12px;margin:6px 0}
+/* Use the space left beside the host chat, including after its composer moves. */
+@container (max-height:600px){
+  .chat nav{padding-block:4px}
+  .chat header{margin-top:0}
+  .chat footer{padding-top:4px}
+  .chat #scope{margin:0 0 4px}
+  .chat #scope button{padding:3px 6px}
+  .chat #modeHint{order:1}
+  .chat .composer{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px;padding:6px 8px}
+  .chat .composer .row{display:contents}
+  .chat #draft{max-height:14cqh}
+  .chat #hint{grid-area:2/1/auto/-1}
+  .chat #hint.shortcut{display:none}
+}
+@container (max-height:300px){
+  .chat nav{padding-block:1px}
+  .chat header{min-height:30px}
+}
 </style>
 </head>
 <body>
@@ -253,25 +277,29 @@ dialog .actions{justify-content:flex-end}
       </div>
     </details>
   </header>
-  <section id="mainProgress" aria-label="总管进度" aria-live="polite" aria-atomic="true" hidden>
-    <div class="row sub"><span id="progressState"></span><time id="progressTime"></time></div>
-    <p id="progressText"></p>
-  </section>
-  <div id="taskTools" hidden>
-    <div class="row progress-row">
-      <label for="acceptedProgress" id="acceptedLabel"></label>
-      <progress id="acceptedProgress" max="1" value="0"></progress>
-      <span id="attention"></span>
+  <section id="content" aria-label="项目内容">
+    <div id="taskMeta">
+      <section id="mainProgress" aria-label="总管进度" aria-live="polite" aria-atomic="true" hidden>
+        <div class="row sub"><span id="progressState"></span><time id="progressTime"></time></div>
+        <p id="progressText"></p>
+      </section>
+      <div id="taskTools" hidden>
+        <div class="row progress-row">
+          <label for="acceptedProgress" id="acceptedLabel"></label>
+          <progress id="acceptedProgress" max="1" value="0"></progress>
+          <span id="attention"></span>
+        </div>
+        <label class="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></svg>
+          <input type="search" id="taskSearch" aria-label="搜索任务" placeholder="搜索任务、负责人或摘要" autocomplete="off">
+          <span id="matches" role="status"></span>
+        </label>
+      </div>
+      <div id="threadTools" class="actions" hidden></div>
+      <p id="error" role="alert" hidden></p>
     </div>
-    <label class="search">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></svg>
-      <input type="search" id="taskSearch" aria-label="搜索任务" placeholder="搜索任务、负责人或摘要" autocomplete="off">
-      <span id="matches" role="status"></span>
-    </label>
-  </div>
-  <div id="threadTools" class="actions" hidden></div>
-  <p id="error" role="alert" hidden></p>
-  <section id="content" aria-label="项目内容"></section>
+    <div id="entries"></div>
+  </section>
   <footer hidden>
     <div id="scope" class="row sub">
       <div class="modes" role="group" aria-label="发送方式">
@@ -340,6 +368,14 @@ function chatFor(id){
   return chats.get(id);
 }
 function nearEnd(box){return box.scrollHeight-box.scrollTop-box.clientHeight<52}
+// Keep the latest reply visible when the host narrows or shortens this pane.
+// A reader who scrolled up keeps their place instead.
+const content=$('content');
+let followEnd=true;
+content.addEventListener('scroll',()=>{followEnd=nearEnd(content)});
+new ResizeObserver(()=>{
+  if(selected&&followEnd)content.scrollTop=content.scrollHeight;
+}).observe(content);
 function stopPolling(){clearTimeout(chatTimer);chatRequest?.abort()}
 const folded=new Set();
 function current(){return data?.threads.find(t=>t.id===selected)}
@@ -816,7 +852,7 @@ async function loadHistory(id,cursor=''){
 function renderChat(t,entering){
   if(!t)return;
   const box=$('content'),top=box.scrollTop,atEnd=nearEnd(box);
-  const frag=document.createDocumentFragment();detail(frag,t);box.replaceChildren(frag);
+  const frag=document.createDocumentFragment();detail(frag,t);$('entries').replaceChildren(frag);
   box.scrollTop=entering?(positions.get(t.id)??box.scrollHeight):atEnd?box.scrollHeight:top;
 }
 function fitDraft(){
@@ -824,6 +860,12 @@ function fitDraft(){
   d.style.height='auto';d.style.height=d.scrollHeight+'px';
   controls();
   if(end)box.scrollTop=box.scrollHeight;
+}
+const shortcut='Enter 发送 · Shift+Enter 换行';
+function composerHint(text){
+  const hint=$('hint');
+  if(hint.textContent!==text)hint.textContent=text;
+  hint.classList.toggle('shortcut',text===shortcut);
 }
 function controls(){
   const t=current();if(!t)return;
@@ -855,8 +897,8 @@ function controls(){
   $('send').disabled=empty||waiting||n>8000||!state.value||!!sending||!!responding;
   const hint=sending?'正在发送…':responding?'正在回复…':waiting?'等待任务开始…':
     !state.value?(error?'请刷新后重试':'正在读取…'):n>8000?'最多 8000 字，已超出 '+(n-8000)+' 字':
-    n>7400?n+' / 8000':'Enter 发送 · Shift+Enter 换行';
-  if($('hint').textContent!==hint)$('hint').textContent=hint;
+    n>7400?n+' / 8000':shortcut;
+  composerHint(hint);
 }
 function updateSide(id,follow=false){
   const t=current();if(!t||t.id!==id)return;
@@ -962,7 +1004,7 @@ async function send(){
   const id=t.id,state=chatFor(id),text=$('draft').value;
   if(!text.trim())return;
   if($('send').disabled){
-    controls();$('hint').textContent='未发送，已保留草稿 · '+$('hint').textContent;return;
+    controls();composerHint('未发送，已保留草稿 · '+$('hint').textContent);return;
   }
   const key=draftKey(id);
   if(draftTurns.has(key)&&draftTurns.get(key)!==t.lastTurnId){
@@ -1019,10 +1061,10 @@ $('copy').onclick=async()=>{
   const text='请转给「'+t.title+'」('+t.path+') 继续处理：'+draft;
   try{
     await navigator.clipboard.writeText(text);
-    if(selected===t.id)$('hint').textContent='已复制，请粘贴到主对话发送';
+    if(selected===t.id)composerHint('已复制，请粘贴到主对话发送');
   }catch{
     if(selected===t.id&&document.hasFocus()&&document.activeElement===$('copy')){
-      $('draft').select();$('hint').textContent='请按 Ctrl+C 复制问题';
+      $('draft').select();composerHint('请按 Ctrl+C 复制问题');
     }
   }
 };
@@ -1225,7 +1267,7 @@ function render(entering=false){
     const view=document.createDocumentFragment();
     projectBanner(view);
     if(tab==='context')context(view);else{tasks(view);if(!data.historical)suggestions(view)}
-    $('content').replaceChildren(view);
+    $('entries').replaceChildren(view);
   }
 }
 let syncing;

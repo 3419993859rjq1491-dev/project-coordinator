@@ -35,6 +35,32 @@ const coordinatorBridge = (() => {
     }
   }
 
+  // Coordinates are local CSS pixels. Choose the largest clear vertical
+  // interval without requesting more space or changing the host's layout.
+  let occlusions = [];
+  function fitHost() {
+    if (closed) return;
+    const height = window.innerHeight;
+    let top = 0, best = 0, space = 0;
+    for (const rect of occlusions) {
+      if (rect.x >= window.innerWidth || rect.x + rect.width <= 0 ||
+          rect.y >= height || rect.y + rect.height <= 0) continue;
+      if (rect.y - top > space) {
+        best = top;
+        space = rect.y - top;
+      }
+      top = Math.max(top, rect.y + rect.height);
+    }
+    if (height - top > space) {
+      best = top;
+      space = height - top;
+    }
+    const style = document.documentElement.style;
+    style.setProperty('--host-top', best + 'px');
+    style.setProperty('--host-bottom', (space ? height - best - space : 0) + 'px');
+  }
+  window.addEventListener('resize', () => { if (occlusions.length) fitHost(); });
+
   function context(update) {
     const html = document.documentElement;
     if (['dark', 'light'].includes(update?.theme)) {
@@ -42,6 +68,12 @@ const coordinatorBridge = (() => {
       html.style.colorScheme = update.theme;
     }
     if (typeof update?.displayMode === 'string') html.dataset.displayMode = update.displayMode;
+    const rects = update?.['openai/occludingRects'];
+    if (Array.isArray(rects)) {
+      occlusions = rects.filter(r => r && [r.x, r.y, r.width, r.height].every(Number.isFinite)
+        && r.width > 0 && r.height > 0).sort((a, b) => a.y - b.y);
+      fitHost();
+    }
   }
 
   function bind(id) {
@@ -130,7 +162,7 @@ const coordinatorBridge = (() => {
       el.style.cssText = css;
       return el;
     };
-    const box = node('div', '', 'position:fixed;inset:0;z-index:9999;overflow:auto;padding:26px 18px;background:Canvas;color:CanvasText');
+    const box = node('div', '', 'position:fixed;inset:var(--host-top) 0 var(--host-bottom);z-index:9999;overflow:auto;padding:26px 18px;background:Canvas;color:CanvasText');
     box.setAttribute('role', 'dialog');
     box.setAttribute('aria-label', '选择本地项目');
     box.append(node('h2', '选择本地项目', 'font-size:17px;margin:0 0 8px'),

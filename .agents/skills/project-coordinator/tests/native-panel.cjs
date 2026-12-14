@@ -199,12 +199,25 @@ async function checkLivePanel(ui){
 
 // Only the parent handles MCP host traffic. The opaque-origin sandbox must
 // bootstrap and perform all reads and edits through its postMessage bridge.
-function mount({html,toolResult}){
+function mount({html,toolResult,split=false}){
   const frame=document.createElement('iframe');
   frame.setAttribute('sandbox','allow-scripts allow-forms');
   frame.style.cssText='width:100vw;height:100vh;display:block;border:0';
   document.body.style.margin='0';
+  let hostContext={theme:'dark'};
+  if(split){
+    // Real focused input in the host document, beside a narrower frame.
+    document.body.style.cssText='margin:0;display:flex;align-items:center';
+    const composer=document.createElement('input');
+    composer.style.flex='1';
+    document.body.append(composer);
+    composer.focus();
+    frame.style.width='345px';
+    hostContext={...hostContext,displayMode:'fullscreen',
+      'openai/occludingRects':[{x:0,y:670,width:300,height:70}]};
+  }
   const post=msg=>frame.contentWindow.postMessage({jsonrpc:'2.0',...msg},'*');
+  window.hostUpdate=params=>post({method:'ui/notifications/host-context-changed',params});
   window.addEventListener('message',async event=>{
     if(event.source!==frame.contentWindow||event.data?.jsonrpc!=='2.0')return;
     const {method,params,id}=event.data;
@@ -214,7 +227,7 @@ function mount({html,toolResult}){
     if(method==='ui/initialize'){
       post({id,result:{
         protocolVersion:'2026-01-26',hostInfo:{name:'qa',version:'1'},
-        hostCapabilities:{serverTools:{},message:{text:{}}},hostContext:{theme:'dark'}
+        hostCapabilities:{serverTools:{},message:{text:{}}},hostContext
       }});
     }else if(method==='ui/notifications/initialized'){
       post({method:'ui/notifications/tool-input',params:{arguments:{}}});
@@ -233,6 +246,51 @@ function mount({html,toolResult}){
   window.sentPrompts=[];
   frame.srcdoc=html;
   document.body.append(frame);
+}
+
+async function checkSplit(page,ui){
+  const draft=ui.locator('#draft'),host=page.locator('input');
+  const text='保留\n多行\n草稿\n调整\n分屏';
+  await ui.locator('#requestMode').click();
+  await draft.fill(text);
+  await host.fill('主对话');
+  await page.evaluate(()=>window.hostUpdate({'openai/occludingRects':[]}));
+  const resize=async(width,height)=>{
+    await page.locator('iframe').evaluate((frame,w)=>frame.style.width=w+'px',width);
+    await page.setViewportSize({width:865,height});
+  };
+  const check=async(top,bottom)=>{
+    await frame.waitForFunction(([top,bottom])=>{
+      const box=document.getElementById('content'),bounds=document.querySelector('main').getBoundingClientRect();
+      return bounds.top===top&&bounds.bottom===bottom&&box.scrollHeight-box.clientHeight-box.scrollTop<2;
+    },[top,bottom]);
+    const metrics=await ui.locator('main').evaluate(main=>{
+      const root=document.documentElement,box=document.getElementById('content');
+      return {top:main.getBoundingClientRect().top,bottom:main.getBoundingClientRect().bottom,
+        send:document.getElementById('send').getBoundingClientRect().bottom,readable:box.clientHeight,
+        overflow:root.scrollWidth>root.clientWidth||root.scrollHeight>root.clientHeight||box.scrollWidth>box.clientWidth};
+    });
+    assert.deepEqual([metrics.top,metrics.bottom,metrics.overflow],[top,bottom,false]);
+    assert.ok(metrics.send<=bottom&&metrics.readable>=90,JSON.stringify(metrics));
+    assert.equal(await draft.inputValue(),text);
+    assert.ok(await host.evaluate(el=>document.activeElement===el&&el.clientWidth>=400));
+  };
+  const frame=await (await page.locator('iframe').elementHandle()).contentFrame();
+  for(const [w,h] of [[260,360],[220,320],[320,420]]){
+    await resize(w,h);
+    await check(0,h);
+  }
+  await page.evaluate(()=>window.hostUpdate({'openai/occludingRects':[
+    {x:0,y:360,width:320,height:55},{x:-20,y:-15,width:50,height:35},
+    {x:360,y:130,width:300,height:100},null]}));
+  await check(20,360);
+  await page.evaluate(()=>window.hostUpdate({'openai/occludingRects':[]}));
+  await resize(345,750);
+  await check(0,750);
+  await page.keyboard.type(' preserved');
+  assert.equal(await host.inputValue(),'主对话 preserved');
+  await draft.fill('');
+  await ui.locator('#askMode').click();
 }
 
 async function run(){
@@ -260,9 +318,10 @@ async function run(){
     assert.equal(toolResult._meta.root,unbound?null:root);
     const {contents}=await server.call('resources/read',{uri});
     assert.equal(contents[0].mimeType,'text/html;profile=mcp-app');
+    assert.deepEqual(contents[0]._meta['openai/ui'].availableDisplayModes,['fullscreen']);
     const channel=process.env.COORDINATOR_BROWSER==='chromium'?undefined:'msedge';
     browser=await chromium.launch({channel,headless:true});
-    const page=await browser.newPage({viewport:{width:345,height:750}});
+    const page=await browser.newPage({viewport:{width:live?345:865,height:750}});
     page.setDefaultTimeout(6500);
     page.on('pageerror',err=>errors.push(err.message));
     await page.route('**/*',route=>{
@@ -282,17 +341,7 @@ async function run(){
       if(result.isError)errors.push(JSON.stringify(result.content));
       return result;
     });
-    if(!live){
-      // Model a host composer that already has keyboard focus before mount.
-      await page.evaluate(()=>{
-        const composer=document.createElement('input');
-        composer.style.position='absolute';
-        composer.style.left='-1000px';
-        document.body.append(composer);
-        composer.focus();
-      });
-    }
-    await page.evaluate(mount,{html:contents[0].text,toolResult});
+    await page.evaluate(mount,{html:contents[0].text,toolResult,split:!live});
     const ui=page.frameLocator('iframe');
     if(live){
       await checkLivePanel(ui);
@@ -306,6 +355,7 @@ async function run(){
     const picker=ui.getByRole('dialog',{name:'选择本地项目'});
     if(unbound)await picker.waitFor();else await wait('首项');
     assert.equal(await page.evaluate(()=>document.activeElement.tagName),'INPUT');
+    assert.equal(await ui.locator('html').evaluate(el=>el.style.getPropertyValue('--host-bottom')),'80px');
     if(unbound){
       assert.ok(await ui.locator('main').evaluate(el=>el.inert));
       await picker.getByRole('button',{name:/^面板测试/}).click();
@@ -360,6 +410,7 @@ async function run(){
     await row('首项').click();
     await wait('首项的公开回复');
     await checkProgress();
+    await checkSplit(page,ui);
     await click('查看 Git 快照');
     await dialog.waitFor();
     const summary=await dialog.innerText();
