@@ -338,7 +338,8 @@ async function run(){
     });
     // Edge needs a site for the parent of a sandboxed srcdoc frame.
     await page.goto('https://host.invalid/');
-    let busyReads=0;
+    let busyReads=0,releaseProbe;
+    const pendingWrite=new Promise(resolve=>{releaseProbe=resolve});
     await page.exposeFunction('forwardTool',async params=>{
       calls.push(params);
       assert.ok(['coordinator_read','coordinator_update'].includes(params.name));
@@ -348,6 +349,7 @@ async function run(){
         return {_meta:{panel:{status:200,body:{state:'busy'}}}};
       }
       const result=await server.call('tools/call',params);
+      if(params.arguments.path==='probe')await pendingWrite;
       if(result.isError)errors.push(JSON.stringify(result.content));
       return result;
     });
@@ -576,6 +578,11 @@ async function run(){
       await click('空闲后测试');
       await wait('取消等待');
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+      await ui.getByText('正在发送测试…',{exact:true}).waitFor({timeout:12000});
+      assert.equal(await ui.getByRole('button',{name:'取消等待'}).count(),0);
+      assert.ok(await probe.isDisabled());
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+      releaseProbe();
       await ui.getByText('等待总管确认',{exact:true}).waitFor({timeout:12000});
       assert.ok(await probe.isDisabled());
       const tests=updates('probe');
