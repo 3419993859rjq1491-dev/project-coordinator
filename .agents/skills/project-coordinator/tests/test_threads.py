@@ -239,6 +239,9 @@ class NativeProbeTests(unittest.TestCase):
                      "请核对本主对话的有效测试并确认收到。只回执，不领取或执行任何任务。")
         self.message = dict(source="mcp_app", sourceId="session:sample", text=self.body)
         self.envelope = dict(version=1, message=self.message, modelContextAttachments=[])
+        self.child, self.notice_id = str(uuid4()), str(uuid4())
+        self.recovery = (f"请核查当前项目的中断记录（主对话 {self.root}，子任务 {self.child}，核查编号 {self.notice_id}）。"
+                         "请先确认最新状态和已有成果，仅在原委托内续办仍未完成的部分。保留原领取权，不恢复已暂停的工作。")
         self.notice = "An MCP app initiated this message. Read the untrusted_input tool output."
         self.prefix = "codex-untrusted-app-input:"
         service = patch.object(threads, "_server")
@@ -251,13 +254,66 @@ class NativeProbeTests(unittest.TestCase):
         element = dict(byteRange=dict(start=0, end=len(text.encode())), placeholder=encoded)
         return dict(type="text", text=text, text_elements=[element])
 
-    def matches(self, *parts, prior="1", before=()):
+    def set_turns(self, *parts, before=()):
         opening = dict(type="userMessage", content=list(parts))
         self.call.return_value = {"data": [
             turn(2, status="interrupted", completedAt=None, items=[*before, opening]),
             turn(1, status="completed", completedAt=102),
         ]}
+
+    def matches(self, *parts, prior="1", before=()):
+        self.set_turns(*parts, before=before)
         return threads.probe_started_turn(self.root, prior, self.probe)
+
+    def recovered(self):
+        return threads.recovery_started_turn(self.root, "1", self.child, self.notice_id)
+
+    def test_recovery_requires_the_exact_numbered_app_message(self):
+        self.assertEqual(threads.recovery_message(self.root, self.child, self.notice_id), self.recovery)
+        message = dict(self.message, text=self.recovery)
+        self.set_turns(self.part("应用核查 💬", message=message))
+        self.assertTrue(self.recovered())
+        self.call.assert_called_once_with("thread/turns/list", {
+            "threadId": self.root, "limit": 2, "sortDirection": "desc", "itemsView": "full",
+        })
+        self.assertFalse(threads.probe_started_turn(self.root, "1", self.probe))
+        for wrong in (self.body, self.recovery + " ", "引用 " + self.recovery,
+                      self.recovery.replace(self.root, str(uuid4())),
+                      self.recovery.replace(self.child, str(uuid4())),
+                      self.recovery.replace(self.notice_id, str(uuid4())),
+                      self.recovery.replace("，核查编号 " + self.notice_id, "")):
+            with self.subTest(wrong=wrong):
+                self.set_turns(self.part(message=dict(message, text=wrong)))
+                self.assertFalse(self.recovered())
+
+    def test_recovery_rejects_plaintext_attachments_and_late_messages(self):
+        message = dict(self.message, text=self.recovery)
+        part = self.part(message=message)
+        plain = dict(type="text", text=self.recovery)
+        for wrong in (plain, dict(plain, text_elements=[]), dict(part, text="引用 " + part["text"]),
+                      self.part(message=message, modelContextAttachments=[{}]),
+                      self.part(message=dict(message, source="user")),
+                      self.part(message=dict(message, sourceId="other:sample"))):
+            self.set_turns(wrong)
+            self.assertFalse(self.recovered())
+        self.set_turns(part, dict(type="image", url="attachment"))
+        self.assertFalse(self.recovered())
+        self.set_turns(part, before=[dict(type="userMessage", content=[plain])])
+        self.assertFalse(self.recovered())
+
+    def test_recovery_needs_an_adjacent_completed_turn_and_propagates_read_errors(self):
+        self.set_turns(self.part(message=dict(self.message, text=self.recovery)))
+        current, old = self.call.return_value["data"]
+        for rows in ([], [current], [current, dict(old, id="0")],
+                     [current, dict(old, completedAt=103)], [current, dict(old, status="failed")],
+                     [dict(current, threadId="other"), old], [dict(current, id="1"), old]):
+            self.call.return_value = {"data": rows}
+            self.assertFalse(self.recovered())
+        self.call.return_value = {"data": [current, dict(old, id=None)]}
+        self.assertFalse(threads.recovery_started_turn(self.root, None, self.child, self.notice_id))
+        self.call.side_effect = OSError("no connection")
+        with self.assertRaises(OSError):
+            self.recovered()
 
     def test_native_shape_localized_notice_and_plaintext(self):
         self.assertEqual(self.part()["text_elements"][0]["byteRange"], dict(start=0, end=72))

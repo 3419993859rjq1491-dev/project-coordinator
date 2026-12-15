@@ -153,19 +153,17 @@ def _unique_fields(pairs):
     return fields
 
 
-def _matches_probe(part, root, probe_id):
-    """Match only the dashboard's probe, never return or interpret app content."""
+def _matches_notice(part, body, legacy_text):
+    """Match one complete app message. Only legacy probes allow plain text."""
     if (not isinstance(part, dict) or part.get("type") != "text"
             or set(part) - {"type", "text", "text_elements"}):
         return False
     text = part.get("text")
     if not isinstance(text, str) or not text.strip():
         return False
-    marker = f"项目总管唤醒测试（主对话 {root}，测试编号 {probe_id}）"
-    body = marker + "。请核对本主对话的有效测试并确认收到。只回执，不领取或执行任何任务。"
     elements = part.get("text_elements", [])
     if elements == []:
-        return text in (marker, marker + "。", body)
+        return text in legacy_text
 
     # The visible text is a host notice. Only one replacement spanning the
     # entire notice is a standalone message. Never search quoted fragments.
@@ -199,8 +197,8 @@ def _matches_probe(part, root, probe_id):
             and message["text"] == body)
 
 
-def probe_started_turn(root, prior, probe_id):
-    """Look for an adjacent turn started by this probe, never expose chat text."""
+def _notice_started_turn(root, prior, body, *, legacy_text=()):
+    """Check the adjacent turn's opening item without exposing chat text."""
     with _server() as call:
         turns = call("thread/turns/list", {
             "threadId": root, "limit": 2, "sortDirection": "desc", "itemsView": "full",
@@ -215,13 +213,30 @@ def probe_started_turn(root, prior, probe_id):
             or current["id"] == prior or any(t.get("threadId", root) != root for t in turns)):
         return False
     # A user can steer an already running turn. Only its opening message and
-    # opening text block can establish that this probe initiated the turn.
+    # opening text block can establish that this notice initiated the turn.
     items = current.get("items")
     if (not isinstance(items, list) or not items or not isinstance(items[0], dict)
             or items[0].get("type") != "userMessage"):
         return False
     parts = items[0].get("content")
-    return isinstance(parts, list) and len(parts) == 1 and _matches_probe(parts[0], root, probe_id)
+    return isinstance(parts, list) and len(parts) == 1 and _matches_notice(parts[0], body, legacy_text)
+
+
+def probe_started_turn(root, prior, probe_id):
+    marker = f"项目总管唤醒测试（主对话 {root}，测试编号 {probe_id}）"
+    body = marker + "。请核对本主对话的有效测试并确认收到。只回执，不领取或执行任何任务。"
+    return _notice_started_turn(root, prior, body, legacy_text=(marker, marker + "。", body))
+
+
+def recovery_message(root, child, notice_id):
+    return (f"请核查当前项目的中断记录（主对话 {root}，子任务 {child}，核查编号 {notice_id}）。"
+            "请先确认最新状态和已有成果，仅在原委托内续办仍未完成的部分。保留原领取权，不恢复已暂停的工作。")
+
+
+def recovery_started_turn(root, prior, child, notice_id):
+    if not isinstance(prior, str) or not prior.strip():
+        return False
+    return _notice_started_turn(root, prior, recovery_message(root, child, notice_id))
 
 
 def _summary(call, row, info):
