@@ -520,6 +520,7 @@ function tasks(view){
   function extraPanels(){
     if(search.value.trim()){
       if(idleWait?.key==='probe'||testing)wakeTest(view);
+      if(idleWait?.child)recoveryList(view,idleWait.child);
       return;
     }
     if(!data.historical){
@@ -680,7 +681,7 @@ function stopIdleWait(problem='',reason='cancelled'){
   const job=idleWait;
   if(!job)return;
   clearTimeout(job.timer);
-  idleError=problem?{key:job.key,problem}:null;
+  idleError=problem?{key:job.key,child:job.child,problem}:null;
   idleWait=null;
   if(job.id&&reason)void endProbeWait(job,reason);
 }
@@ -699,18 +700,21 @@ async function stillIdle(job,turn,path){
     return here()&&latest.state==='idle'&&latest.turn===turn;
   }catch{return false}
 }
-function idleButton(key,label,deliver){
+function beginWait(key,child){
+  idleError=null;
+  return idleWait={key,child,root:data.root,page:idlePage,retries:0,expires:Date.now()+600000};
+}
+function idleButton(key,label,deliver,child){
   const armed=idleWait?.key===key;
   const control=button('action',armed?'取消等待':label,()=>{
     if(armed){stopIdleWait();render();return}
-    if(idleWait||!canNotifyHere()||document.hidden)return;
-    const job=idleWait={key,root:data.root,page:idlePage,retries:0,expires:Date.now()+600000};
+    if(idleWait||!canNotifyHere()||document.hidden||(busy&&syncing?.target!==data.root))return;
+    const job=beginWait(key,child);
     if(key==='probe'&&data.probeTrace){
       job.id=crypto.randomUUID();
       job.registration=saveSignal('probe',{id:job.id,wait:'start'});
       probeProblem='';
     }
-    idleError=null;
     render();
     async function check(){
       if(idleWait!==job)return;
@@ -741,7 +745,8 @@ function idleButton(key,label,deliver){
         }
         if(status.state==='busy'){job.timer=setTimeout(check,5000);return}
         if(status.state!=='idle'||!status.turn)throw Error();
-        stopIdleWait('',null);
+        // Recovery remains cancellable through its final read-only check.
+        if(!job.child)stopIdleWait('',null);
         void deliver(status.turn,job);
       }catch{
         if(idleWait===job){
@@ -843,7 +848,7 @@ function wakeTest(view){
       }));
       view.append(box);return;
     }
-    if(idleWait)status.textContent=idleWait.registration?'正在登记等待…':
+    if(idleWait?.key==='probe')status.textContent=idleWait.registration?'正在登记等待…':
       idleWait.retries?'连接暂时中断，正在重试空闲检查 · '+idleWait.retries+'/2':'等待主对话完成 · 仅此页，最长 10 分钟';
     else if(idleError?.key==='probe')status.textContent=idleError.problem;
     box.append(idleButton('probe','空闲后测试',sendTest));
@@ -851,39 +856,68 @@ function wakeTest(view){
   view.append(box);
 }
 const checks=new Map();
-function recoveryList(view){
-  if(!data.recovery?.length)return;
+async function checkRecovery(turn,job){
+  const {root,child,key,page}=job;
+  job.checking=true;
+  render();
+  let ready=false;
+  try{
+    const result=await readIdle('recheck/'+child+'/'+key+(turn?'/'+turn:''));
+    ready=turn?result.state==='idle'&&result.turn===turn:result.state==='ready';
+  }catch{} // A failed read never authorizes a notification.
+  if(idleWait!==job)return;
+  if(!ready||document.hidden||page!==idlePage||data.root!==root||!canNotifyHere()||
+     Date.now()>=job.expires||data.recoveryChecks?.[child]!==key){
+    stopIdleWait('未能确认最新状态，核查通知未发送。请刷新后再试。');
+    render();return;
+  }
+  stopIdleWait();
+  checks.set(key,'正在通知…');
+  render();
+  try{
+    await notifyCoordinator('请核查当前项目的中断记录（主对话 '+root+'，子任务 '+child+
+      '）。请先确认最新状态和已有成果，仅在原委托内续办仍未完成的部分。保留原领取权，不恢复已暂停的工作。',root);
+    checks.set(key,'已通知核查');
+  }catch{checks.set(key,'重试核查通知')}
+  if(root===data.root&&!selected&&tab==='tasks'&&(!busy||syncing?.target===root))render();
+}
+function recoveryList(view,onlyChild){
+  const stale=idleError?.child&&data.recoveryChecks?.[idleError.child]!==idleError.key;
+  const problem=data.recoveryProblem||(stale&&idleError.problem);
+  if(!data.recovery?.length&&!problem)return;
   const list=elem('section');list.id='recoveryList';list.setAttribute('aria-label','待恢复');
   list.append(elem('h2','','待恢复'));
+  if(problem)list.append(elem('p','sub',problem));
+  if(data.recoveryProblem||!data.recovery?.length){view.append(list);return}
   const groups=new Map();
   for(const item of data.recovery){
     if(!groups.has(item.threadId))groups.set(item.threadId,[]);
     groups.get(item.threadId).push(item);
   }
   for(const [id,items] of groups){
+    if(onlyChild&&id!==onlyChild)continue;
     const task=data.threads.find(t=>t.id===id);
     const card=elem('article'),head=elem('div','row');
     head.append(task?button('person',task.title,()=>select(id)):elem('strong','','未关联的子任务'));
-    const key=JSON.stringify([data.root,id,items]);
-    const sent=checks.get(key);
-    if(task&&canNotifyHere()&&items.every(i=>i.action!=='hold')){
-      const check=button('action',sent||'通知总管核查',async()=>{
-        if(!canNotifyHere()||checks.has(key))return;
-        const root=data.root;
-        checks.set(key,'正在通知…');check.disabled=true;
-        try{
-          await notifyCoordinator('请核查当前项目的中断记录（主对话 '+root+'，子任务 '+id+
-            '）。请先确认最新状态和已有成果，仅在原委托内续办仍未完成的部分。保留原领取权，不恢复已暂停的工作。',root);
-          checks.set(key,'已通知核查');
-        }catch{checks.delete(key)}
-        if(root===data.root){
-          if(!checks.has(key)){check.disabled=false;check.textContent='重试核查通知'}
-          else render();
-        }
-      });
-      check.disabled=!!sent;head.append(check);
-    }
+    const key=data.recoveryChecks?.[id];
     card.append(head);
+    if(task&&/^[a-f0-9]{64}$/.test(key)&&canNotifyHere()&&items.every(i=>i.action!=='hold')){
+      const sent=checks.get(key),retry=sent==='重试核查通知',armed=idleWait?.key===key;
+      const check=button('action',sent||'通知总管核查',()=>{
+        if(idleWait||!canNotifyHere()||document.hidden||(busy&&syncing?.target!==data.root))return;
+        void checkRecovery(null,beginWait(key,id));
+      });
+      check.disabled=!!idleWait||!!sent&&!retry;
+      head.append(check);
+      if(data.idleWake&&(!sent||retry))head.append(idleButton(key,'空闲后核查',checkRecovery,id));
+      const hint=armed?(idleWait.checking?'正在核对最新状态…':'等待主对话完成 · 仅此页，最长 10 分钟'):
+        idleError?.key===key?idleError.problem:retry?'通知结果未确认，请先查看主对话。':'';
+      if(hint){
+        const status=elem('p','sub',hint);
+        status.setAttribute('role','status');
+        card.append(status);
+      }
+    }
     for(const item of items){
       const job=item.source==='team'?data.team.find(j=>j.key===item.key):null;
       card.append(elem('p','sub',(job?.title||'追加要求')+' · '+item.reason));
@@ -1533,6 +1567,8 @@ async function refresh(target=data?.root,force=false){
     }
     if(registered&&registered===idleWait&&next.root===registered.root&&
        (next.probe?.id!==registered.id||next.probe.state!=='waiting'))stopIdleWait('',null);
+    if(idleWait?.child&&next.recoveryChecks?.[idleWait.child]!==idleWait.key)
+      stopIdleWait('待恢复记录已变化，核查通知未发送。');
     data=next;
     if(!data.historical)activeData=data;
     if(first){

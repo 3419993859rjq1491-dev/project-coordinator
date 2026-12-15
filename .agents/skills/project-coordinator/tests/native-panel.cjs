@@ -39,6 +39,7 @@ def views(project):
     assert project == root
     return json.loads(r'${JSON.stringify(views)}')
 workspaces.views = views
+workspaces.entries = lambda project: [dict(info,child=tid) for tid,info in views(project).items()]
 def team_views(project):
     if project == '${past}': return []
     assert project == root
@@ -50,6 +51,7 @@ def team_views(project):
              after='sum', result='', feedback='', round=0),
     ]
 team.views = team_views
+team.list_items = lambda project, actor: team_views(project)
 # Keep the real Chat, including its polling, per-task state and turn validation.
 # Replace only the model-facing subprocess.
 class FakeFork:
@@ -356,6 +358,89 @@ async function checkReturn(page,ui){
   console.log('Delayed reads and 520 messages, return to overview (ms)',timings);
 }
 
+async function checkRecovery(page,ui,turn){
+  const list=ui.locator('#recoveryList');
+  const control=name=>list.getByRole('button',{name,exact:true});
+  const later=control('空闲后核查'),now=control('通知总管核查'),cancel=control('取消等待');
+  // Keep the real MCP checks and delay the host's answers until a user action.
+  await page.evaluate(()=>{
+    const forward=window.forwardTool;
+    window.rechecks=[];
+    window.forwardTool=async params=>{
+      const path=params.arguments.path,result=await forward(params);
+      if(path.startsWith('recheck/')){
+        window.rechecks.push({path,body:result._meta.panel.body});
+        const replacement=await new Promise(resolve=>{window.deliverCheck=resolve});
+        if(replacement)result._meta.panel.body=replacement;
+      }
+      if(path.startsWith('data?project=')&&window.problem){
+        Object.assign(result._meta.panel.body,{recoveryProblem:'无法核对派工记录',recovery:[],recoveryChecks:{}});
+      }
+      return result;
+    };
+    window.restoreTools=()=>{window.forwardTool=forward};
+  });
+  async function hold(control){
+    await control.click();
+    await page.waitForFunction(()=>!!window.deliverCheck);
+    await list.getByText('正在核对最新状态…').waitFor();
+    assert.ok(await now.isDisabled());
+    assert.ok(await cancel.isEnabled());
+  }
+  const deliver=body=>page.evaluate(async body=>{
+    window.deliverCheck(body);
+    window.deliverCheck=null;
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+  },body);
+  await hold(later);
+  await cancel.click();
+  await deliver();
+  await hold(now);
+  await ui.locator('#project').selectOption(past);
+  await ui.getByText('历史项目 · 只读').waitFor();
+  await deliver();
+  assert.equal(await ui.locator('#project').inputValue(),past);
+  await ui.locator('#project').selectOption(root);
+  await hold(later);
+  await deliver({state:'idle',turn:randomUUID()});
+  await list.getByText(/核查通知未发送/).waitFor();
+  await hold(now);
+  await deliver({state:'hold'});
+  await list.getByText(/核查通知未发送/).waitFor();
+  await hold(later);
+  await page.evaluate(()=>{window.problem=true});
+  await ui.locator('#refresh').click();
+  await list.getByText('无法核对派工记录').waitFor();
+  assert.equal(await list.getByRole('button').count(),0);
+  await deliver();
+  await page.evaluate(()=>{window.problem=false});
+  await ui.locator('#refresh').click();
+  await hold(later);
+  assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+  await deliver();
+  await control('已通知核查').waitFor();
+  assert.ok(await control('已通知核查').isDisabled());
+  assert.equal(await later.count(),0);
+  const {prompts,reads}=await page.evaluate(()=>{
+    window.restoreTools();
+    return {prompts:window.sentPrompts,reads:window.rechecks};
+  });
+  assert.equal(reads.length,6);
+  for(const [i,{path,body}] of reads.entries()){
+    const immediate=i===1||i===3;
+    const [route,child,hash,...turns]=path.split('/');
+    assert.equal(route,'recheck');
+    assert.equal(child,first);
+    assert.match(hash,/^[0-9a-f]{64}$/);
+    assert.deepEqual(turns,immediate?[]:[turn]);
+    assert.deepEqual(body,immediate?{state:'ready'}:{state:'idle',turn});
+  }
+  assert.equal(prompts.length,1);
+  const message=prompts[0].content[0].text;
+  assert.ok(message.includes(root)&&message.includes(first));
+  assert.doesNotMatch(message,/仅供恢复检查的要求|补测空订单|汇总金额/);
+}
+
 async function checkSplit(page,ui){
   const draft=ui.locator('#draft'),host=page.locator('input');
   const text='保留\n多行\n草稿\n调整\n分屏';
@@ -531,6 +616,8 @@ async function run(){
     const pausedCard=recovery.locator('article').filter({hasText:'暂停中的任务'});
     assert.equal(await pausedCard.count(),1);
     assert.equal(await pausedCard.getByRole('button',{name:'通知总管核查'}).count(),0);
+    assert.equal(await pausedCard.getByRole('button',{name:'空闲后核查'}).count(),0);
+    assert.equal(await recovery.getByRole('button',{name:'空闲后核查'}).count(),unbound?0:1);
     assert.equal(await probe.isVisible(),!unbound);
     assert.equal(await ui.getByRole('button',{name:'空闲后测试'}).isVisible(),!unbound);
     assert.equal(await notify.count(),unbound?0:1);
@@ -737,6 +824,7 @@ async function run(){
       await wait('首项');
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
 
+      await checkRecovery(page,ui,wakes[0].idleTurn);
       // The wait is visible to a second reader before any test message exists.
       const readProbe=async()=> (await server.call('tools/call',
         {name:'coordinator_read',arguments:{root,path:'data'}}))._meta.panel.body.probe;
