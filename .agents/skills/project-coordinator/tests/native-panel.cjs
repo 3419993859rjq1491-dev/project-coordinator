@@ -409,6 +409,10 @@ async function run(){
     await page.goto('https://host.invalid/');
     let busyReads=0,failIdle=false,releaseProbe,changeTurnAfterReservation=false,nextTurn;
     const pendingWrite=new Promise(resolve=>{releaseProbe=resolve});
+    let holdHistory=false,waitEnded,deliveryReady,releaseDelivery;
+    const stoppedWait=new Promise(resolve=>{waitEnded=resolve});
+    const receivedDelivery=new Promise(resolve=>{deliveryReady=resolve});
+    const delayedDelivery=new Promise(resolve=>{releaseDelivery=resolve});
     let delayNotice=false,releaseNotice,registered,finished;
     const deferredNotice=new Promise(resolve=>{releaseNotice=resolve});
     const registeredNotice=new Promise(resolve=>{registered=resolve});
@@ -431,6 +435,16 @@ async function run(){
         return {_meta:{panel:{status:200,body:{state:'idle',turn}}}};
       }
       const result=await server.call('tools/call',params);
+      if(holdHistory&&params.arguments.path==='data?project='+past){
+        if(holdHistory==='delivery')releaseDelivery();
+        else await stoppedWait;
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+      }
+      if(holdHistory==='delivery'&&params.arguments.body?.delivery){
+        deliveryReady();
+        await delayedDelivery;
+      }
+      if(holdHistory&&params.arguments.body?.wait==='cancelled')waitEnded();
       if(changeTurnAfterReservation&&params.arguments.body?.state==='sending'){
         nextTurn=randomUUID();
         changeTurnAfterReservation=false;
@@ -740,6 +754,17 @@ async function run(){
       assert.deepEqual(updates('probe').at(-1),{id:replacement,wait:'cancelled'});
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
 
+      // Cancelling the old page's wait must not supersede slow project navigation.
+      await click('空闲后测试');
+      await wait('等待主对话完成 · 仅此页，最长 10 分钟');
+      holdHistory=true;
+      await ui.locator('#project').selectOption(past);
+      await wait('历史项目 · 只读');
+      holdHistory=false;
+      await ui.locator('#project').selectOption(root);
+      await wait('已取消等待，测试未发送。');
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+
       busyReads=1;
       await click('空闲后测试');
       await wait('取消等待');
@@ -759,7 +784,17 @@ async function run(){
       assert.equal(reserved.wait,'ready');
       assert.equal(started.id,reserved.id);
       assert.deepEqual(cancelled,{id:reserved.id,state:'cancelled'});
+      // A late host delivery acknowledgement must respect the same navigation.
+      holdHistory='delivery';
       await click('空闲后测试');
+      await Promise.race([receivedDelivery,new Promise((_,reject)=>{
+        const timer=setTimeout(()=>reject(Error('No delivery acknowledgement')),6500);
+        timer.unref();
+      })]);
+      await ui.locator('#project').selectOption(past);
+      await wait('历史项目 · 只读');
+      holdHistory=false;
+      await ui.locator('#project').selectOption(root);
       await ui.getByText('桌面端已接收，等待总管确认',{exact:true}).waitFor({timeout:12000});
       assert.ok(await probe.isDisabled());
       const tests=updates('probe').slice(-3);
@@ -790,7 +825,7 @@ async function run(){
     const changes=Array.from({length:unbound?1:2},()=>['request/'+second,'cancel/'+second]).flat();
     if(!unbound)changes.push('request/'+second);
     const expected=['chat/'+first,...changes,'chat/'+first,'record'];
-    if(!unbound)expected.push('cancel/'+second,...Array(11).fill('probe'));
+    if(!unbound)expected.push('cancel/'+second,...Array(13).fill('probe'));
     assert.deepEqual(calls.filter(c=>c.name==='coordinator_update').map(c=>c.arguments.path)
       .filter(path=>path!=='wake/'+second),expected);
     if(!unbound){

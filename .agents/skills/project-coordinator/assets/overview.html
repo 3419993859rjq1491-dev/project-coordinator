@@ -651,6 +651,13 @@ function leaveIdlePage(){
   stopIdleWait();
   idleError=null;
 }
+function refreshProbe(root){
+  // A user-selected project owns its in-flight navigation. The previous view's
+  // cancellation or delivery acknowledgement must not cancel that request.
+  if(data.root!==root||(busy&&syncing?.target!==root))return;
+  render();
+  if(!document.hidden)void refresh(root,true);
+}
 async function endProbeWait(job,reason){
   // A click on Cancel can precede the reply to the first write.
   if(endingProbe)return;
@@ -666,10 +673,7 @@ async function endProbeWait(job,reason){
     if(job.root===data.root&&!idleWait)probeProblem='等待记录未确认，请刷新核对。';
   }finally{
     endingProbe=false;
-    if(job.root===data.root&&!idleWait&&!testing){
-      render();
-      void refresh(job.root,true);
-    }
+    if(!idleWait&&!testing)refreshProbe(job.root);
   }
 }
 function stopIdleWait(problem='',reason='cancelled'){
@@ -809,7 +813,7 @@ function wakeTest(view){
     }
     finally{
       testing=false;
-      if(root===data.root){render();void refresh(root,true)}
+      refreshProbe(root);
     }
   }
   const test=button('action','测试唤醒',()=>sendTest());
@@ -1495,6 +1499,7 @@ async function refresh(target=data?.root,force=false){
   stopChanges();
   syncing?.abort();
   const req=syncing=new AbortController();
+  req.target=target;
   // A read begun before the wait was registered can return an older probe.
   const registered=idleWait?.id&&!idleWait.registration?idleWait:null;
   let failed=false;
