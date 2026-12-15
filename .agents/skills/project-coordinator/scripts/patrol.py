@@ -11,7 +11,6 @@ from uuid import uuid4
 
 import inbox
 import records
-import recovery
 import team
 from threads import read_threads
 import wake
@@ -50,16 +49,103 @@ def _slot(source, key, tid):
     return source, key, tid if source == "inbox" else ""
 
 
-def plan(root, threads, requests, tasks, git, notices, *, paused=False, pause=(), reservations=()):
-    """Return suggestions only. Recheck native turns and claim rights before acting."""
-    rows = []
+def _descendant(index, root, child):
+    # A task may belong to a grandchild. Never use a saved or orphaned row as
+    # evidence that the intended recipient can still be reached in this project.
+    seen = set()
+    current = child
+    while current != root:
+        row = index.get(current)
+        if not row or current in seen or row.get("savedOnly"):
+            return None
+        seen.add(current)
+        current = row.get("parent")
+    return index.get(child) if seen else None
+
+
+def _bad_snapshot(git, tid):
+    if tid not in git:
+        return False
+    snapshot = git[tid]
+    return not isinstance(snapshot, dict) or snapshot.get("status") not in workspaces.USABLE
+
+
+def _pending(index, root, requests, tasks, git):
+    """Resolve existing commitments before any new claim. Team work takes priority."""
+    def suggest(child, reason, review, owner=None):
+        row = _descendant(index, root, child)
+        turn = row.get("lastTurnId") if row else None
+        if not isinstance(turn, str) or not turn.strip():
+            turn = None
+        status = row.get("status") if row else None
+        if status == "paused":
+            action, reason = "hold", "任务已暂停，等待明确恢复指令。"
+        elif review:
+            action, reason = "review", review
+        elif not row:
+            action, reason = "hold", "无法在当前项目确认原子对话。"
+        elif status == "running":
+            action, reason = "wait", "成员正在工作，等待结果。"
+        elif status not in ("done", "blocked") or row.get("canReply") is not True or not turn:
+            action, reason = "hold", "无法确认最新轮次已结束，暂不续办。"
+        elif owner and not _descendant(index, root, owner):
+            action, reason = "hold", "无法在当前项目确认原执行者，请核对交付来源。"
+        elif any(_bad_snapshot(git, tid) for tid in (child, owner) if tid):
+            action, reason = "hold", "工作树快照异常，请先核对分支与路径。"
+        else:
+            action = "resume"
+        return action, reason
+
+    for task in tasks:
+        state = task.get("state")
+        if state not in ("working", "changes", "review"):
+            continue
+        owner, reviewer = task.get("owner"), task.get("reviewer")
+        members = task.get("members")
+        review = None
+        if (not owner or not reviewer or root in (owner, reviewer)
+                or not isinstance(members, list) or owner not in members or reviewer in members):
+            review = "任务分工异常，请核对原执行者和独立验收者。"
+        child = reviewer if state == "review" else owner
+        reason = {"working": "原执行者已结束本轮，请核实未交付工作。",
+                  "changes": "任务已退回，请原执行者核对意见后返工。",
+                  "review": "任务待验收，请原验收者核对最新提交。"}[state]
+        action, reason = suggest(child, reason, review, owner)
+        if state == "changes" and task["round"] >= 2 and action != "hold":
+            action, reason = "review", "已连续退回两轮，由总管核查后再决定。"
+        elif state == "review" and (_descendant(index, root, owner) or {}).get("status") == "paused":
+            action, reason = "hold", "原执行者已暂停，先核对暂停范围。"
+        yield "team", task["key"], child, state, action, reason
+
+    accepted_owners = {t.get("owner") for t in tasks if t.get("state") == "accepted"}
+    for request in requests:
+        state = request.get("state")
+        if state not in ("received", "blocked"):
+            continue
+        child = request.get("threadId")
+        claimant = request.get("claimant")
+        review = None
+        if state == "blocked":
+            review = "追加要求已标记需跟进，请核对阻塞原因。"
+        elif claimant == root:
+            review = "主对话已领取，请由总管核实并回执。"
+        elif not child or claimant != child:
+            review = "领取人与原子任务不符，请核对领取权。"
+        reason = ("该成员已有通过验收的任务，请先核实本要求，已完成则只补回执。"
+                  if child in accepted_owners else "原领取者已结束本轮，请核实进度后继续并回执。")
+        action, reason = suggest(child, reason, review)
+        yield "inbox", request["id"], child, state, action, reason
+
+
+def decisions(root, threads, requests, tasks, git, notices, *, paused=False, pause=(),
+              reservations=(), recovery_only=False):
+    """Plan existing commitments first. Recovery stops there, without dispatch handles."""
     index = {}
     for row in threads:
         tid = row.get("id")
         if tid and tid != root and row.get("root", root) == root:
             if paused or tid in pause:
                 row = dict(row, status="paused")
-            rows.append(row)
             index[tid] = row if tid not in index else None
     if not set(pause) <= index.keys():
         raise ValueError("Unknown pause target")
@@ -82,13 +168,13 @@ def plan(root, threads, requests, tasks, git, notices, *, paused=False, pause=()
     items, seen = [], set()
 
     def thread(tid):
-        return recovery._descendant(index, root, tid)
+        return _descendant(index, root, tid)
 
     def availability(tid):
         row = thread(tid)
         if not row or row.get("status") == "paused":
             return "hold", "成员已暂停或无法确认所属对话。"
-        if recovery._bad_snapshot(git, tid):
+        if _bad_snapshot(git, tid):
             return "hold", "工作树快照异常，先核对分支和路径。"
         if row.get("status") == "running":
             return "wait", "成员正在工作，避免重复派工。"
@@ -104,11 +190,14 @@ def plan(root, threads, requests, tasks, git, notices, *, paused=False, pause=()
 
     def emit(source, key, tid, state, action, reason, **extra):
         row = thread(tid)
+        if recovery_only and row and row.get("status") == "running":
+            return
         slot = _slot(source, key, tid)
         attempt = active.get(slot)
         if attempt:
-            extra["reservation"] = attempt["reservation"]
-            if not row or row.get("status") == "paused" or recovery._bad_snapshot(git, tid):
+            if not recovery_only:
+                extra["reservation"] = attempt["reservation"]
+            if not row or row.get("status") == "paused" or _bad_snapshot(git, tid):
                 action, reason = "hold", "已登记派工，先核对成员状态与工作树。"
             elif action != "hold" and row.get("status") != "running":
                 if row.get("canReply") is not True or not row.get("lastTurnId"):
@@ -129,7 +218,7 @@ def plan(root, threads, requests, tasks, git, notices, *, paused=False, pause=()
                     reason=reason, turnId=row.get("lastTurnId") if row else None, **extra)
         if source == "team":
             item["round"] = by_key[key]["round"]
-        if action in ("resume", "claim"):
+        if not recovery_only and action in ("resume", "claim"):
             # Recheck the exact suggestion, including the pause set and round,
             # on reserve. Releasing an attempt also invalidates its old token.
             stamp = [root, sorted(set(pause)), item, stages[slot], row["status"],
@@ -137,30 +226,10 @@ def plan(root, threads, requests, tasks, git, notices, *, paused=False, pause=()
             item["token"] = sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()
         items.append(item)
 
-    pending = [t for t in tasks if t["state"] in ("working", "changes", "review")]
-    # Resume an existing commitment before suggesting any fresh claim.
-    suggestions = {(s["source"], s["key"], s["threadId"]): s
-                   for s in recovery.plan(root, rows, requests, tasks, git)}
-    for source, records in (("team", pending), ("inbox", requests)):
-        for r in records:
-            state = r["state"]
-            if state == "queued":
-                continue
-            if source == "team":
-                key = r["key"]
-                tid = r["reviewer"] if state == "review" else r["owner"]
-            else:
-                key, tid = r["id"], r["threadId"]
-            advice = suggestions.get((source, key, tid))
-            if advice:
-                action, reason = advice["action"], advice["reason"]
-            else:
-                action, reason = "wait", "成员正在工作，等待结果。"
-            if source == "team" and state == "changes" and r["round"] >= 2 and action != "hold":
-                action, reason = "review", "已连续退回两轮，由总管核查后再决定。"
-            if source == "team" and state == "review" and (thread(r["owner"]) or {}).get("status") == "paused":
-                action, reason = "hold", "原执行者已暂停，先核对暂停范围。"
-            emit(source, key, tid, state, action, reason)
+    for args in _pending(index, root, requests, tasks, git):
+        emit(*args)
+    if recovery_only:
+        return items
 
     for r in requests:
         if r["state"] != "queued":
@@ -214,6 +283,13 @@ def plan(root, threads, requests, tasks, git, notices, *, paused=False, pause=()
         action, reason = availability(tid)
         if action != "claim":
             emit("thread", tid, tid, row.get("status", "unknown"), action, reason)
+    return items
+
+
+def plan(root, threads, requests, tasks, git, notices, *, paused=False, pause=(), reservations=()):
+    """Return suggestions only. Recheck native turns and claim rights before acting."""
+    items = decisions(root, threads, requests, tasks, git, notices, paused=paused, pause=pause,
+                      reservations=reservations)
     return {"complete": not items and not paused, "items": items}
 
 
@@ -224,6 +300,22 @@ class ReservationConflict(RuntimeError):
 def _attempts(db, root):
     db.row_factory = sqlite3.Row
     return [dict(row) for row in db.execute("SELECT * FROM reservations WHERE root=?", (root,))]
+
+
+def _ledger_path():
+    path = records.DIRECTORY / "patrol.sqlite3"
+    if path.is_symlink():
+        raise ValueError("巡检登记路径无效。")
+    return path
+
+
+def reservations(root):
+    """A missing ledger is empty. Unreadable reservations must not be ignored."""
+    path = _ledger_path()
+    if not path.exists():
+        return []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        return _attempts(db, root)
 
 
 def _snapshot(root, pause, paused, attempts, threads=None):
@@ -239,9 +331,10 @@ def _snapshot(root, pause, paused, attempts, threads=None):
 
 
 def inspect(root, *, pause=(), paused=False, reserve=None, release=None):
-    path = records.DIRECTORY / "patrol.sqlite3"
-    if path.is_symlink():
-        raise ValueError("巡检登记路径无效。")
+    if reserve is None and release is None:
+        return _snapshot(root, pause, paused, reservations(root))
+
+    path = _ledger_path()
     if release is not None:
         inbox._identifier(release)
         if not path.exists():
@@ -252,13 +345,6 @@ def inspect(root, *, pause=(), paused=False, reserve=None, release=None):
             if changed.rowcount != 1:
                 raise ReservationConflict()
         return {"released": release}
-
-    if reserve is None:
-        attempts = []
-        if path.exists():
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                attempts = _attempts(db, root)
-        return _snapshot(root, pause, paused, attempts)
 
     # Serialize the decision and ledger update, not the native API call. The
     # recipient still has to claim in the authoritative inbox/team database.

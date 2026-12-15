@@ -15,6 +15,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import inbox
+import patrol
 import records
 import recovery
 
@@ -106,6 +107,80 @@ class RecoveryTests(unittest.TestCase):
             items = self.plan(tasks=[dict(self.task, state="review")], git=git)
             expected = "resume" if state in ("ready", "dirty") else "hold"
             self.assertEqual([i["action"] for i in items], [expected, expected])
+
+    def test_current_matches_patrol_without_exposing_dispatch_details(self):
+        team = dict(self.task, round=1, result="私有内容")
+        rows = [self.worker, self.judge]
+        with tempfile.TemporaryDirectory() as folder, patch.object(records, "DIRECTORY", Path(folder)):
+            for tasks, requests, threads, expected in (
+                ([team], [self.request], rows, ["resume", "wait"]),
+                ([dict(team, state="changes", round=2)], [], rows, ["review"]),
+                ([dict(team, state="review")], [],
+                 [dict(self.worker, status="paused"), self.judge], ["hold"]),
+                ([dict(team, state="review")], [], rows, ["resume"]),
+            ):
+                with self.subTest(expected=expected):
+                    args = (self.root, threads, requests, tasks, {})
+                    items = recovery.current(*args)
+                    self.assertEqual([i["action"] for i in items], expected)
+                    self.assertEqual(items[0]["round"], tasks[0]["round"])
+                    self.assertEqual(items[0]["state"], tasks[0]["state"])
+                    self.assertNotIn("私有内容", str(items))
+                    self.assertEqual(items, [{k: v for k, v in i.items() if k != "token"}
+                                             for i in patrol.plan(*args, {})["items"]
+                                             if i["source"] != "thread"])
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_current_has_no_new_claims_running_members_or_unassigned_threads(self):
+        rows = [dict(self.worker, status="running"), dict(self.judge, status="blocked")]
+        requests = [self.request, dict(self.request, state="queued", id=str(uuid4())),
+                    dict(self.request, state="blocked", id=str(uuid4()))]
+        tasks = [dict(self.task, state="changes", round=2),
+                 dict(self.task, state="queued", key="fresh", owner=None, round=0)]
+        with tempfile.TemporaryDirectory() as folder, patch.object(records, "DIRECTORY", Path(folder)):
+            self.assertEqual(recovery.current(self.root, rows, requests, tasks, {}), [])
+
+    def test_current_and_cli_respect_dispatch_across_turns_and_release(self):
+        out = StringIO()
+        with tempfile.TemporaryDirectory() as folder, patch.object(records, "DIRECTORY", Path(folder)), \
+                patch.dict(os.environ, CODEX_THREAD_ID=self.root), \
+                patch.object(recovery, "read_threads", return_value=[self.worker]), \
+                patch.object(patrol, "read_threads", return_value=[self.worker]):
+            key = self.root, self.owner, self.key
+            inbox.submit(self.root, self.owner, self.turn, "私有内容", self.key)
+            inbox.claim(*key, actor=self.owner)
+            args = (self.root, [self.worker], inbox.list_items(self.root, include_claimant=True), [], {})
+            [entry] = patrol.inspect(self.root)["items"]
+            handle = patrol.inspect(self.root, reserve=entry["token"])["reserved"]["reservation"]
+            before = {p: p.read_bytes() for p in Path(folder).iterdir()}
+            for turn in (self.turn, str(uuid4())):
+                self.worker["lastTurnId"] = turn
+                [item] = recovery.current(*args)
+                self.assertEqual((item["action"], item["state"], item["turnId"]), ("review", "received", turn))
+                self.assertEqual(set(item), {"source", "threadId", "turnId", "key", "action", "state", "reason"})
+                self.assertNotIn(handle, str(item))
+                self.assertNotIn("私有内容", str(item))
+            with redirect_stdout(out):
+                recovery.main([])
+            self.assertEqual(json.loads(out.getvalue()), [item])
+            self.assertEqual(before, {p: p.read_bytes() for p in Path(folder).iterdir()})
+            patrol.inspect(self.root, release=handle)
+            self.assertEqual(recovery.current(*args)[0]["action"], "resume")
+
+    def test_cli_does_not_treat_an_unreadable_ledger_as_an_empty_ledger(self):
+        err, out = StringIO(), StringIO()
+        with tempfile.TemporaryDirectory() as folder, patch.object(records, "DIRECTORY", Path(folder)), \
+                patch.dict(os.environ, CODEX_THREAD_ID=self.root), \
+                patch.object(recovery, "read_threads", return_value=[self.worker]), \
+                redirect_stdout(out), redirect_stderr(err):
+            inbox.submit(self.root, self.owner, self.turn, "私有内容", self.key)
+            inbox.claim(self.root, self.owner, self.key, actor=self.owner)
+            (Path(folder) / "patrol.sqlite3").write_bytes(b"not a database")
+            with self.assertRaises(SystemExit) as error:
+                recovery.main([])
+            self.assertNotEqual(error.exception.code, 0)
+            self.assertIn("无法确认恢复状态", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
 
     def test_concurrent_readers_do_not_claim_reassign_or_write(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(records, "DIRECTORY", Path(folder)):
