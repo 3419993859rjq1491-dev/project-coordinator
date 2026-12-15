@@ -40,6 +40,49 @@ def change_token(root):
     return _change_token(root, records.read(root)[1], progress.latest(root))
 
 
+def _recovery_checks(root, threads, followups):
+    """Identify the exact group the user saw. A digest never grants claim rights."""
+    groups = {}
+    for item in followups:
+        groups.setdefault(item["threadId"], []).append(item)
+    checks = {}
+    for row in threads:
+        child = row["id"]
+        group = groups.get(child)
+        if (not group or row.get("status") not in ("done", "blocked")
+                or row.get("canReply") is not True or not row.get("lastTurnId")
+                or any(i["turnId"] != row["lastTurnId"] or i["action"] == "hold" for i in group)
+                or not any(i["action"] in ("resume", "review") for i in group)):
+            continue
+        stamp = json.dumps([root, row["status"], group], sort_keys=True)
+        checks[child] = sha256(stamp.encode()).hexdigest()
+    return checks
+
+
+def _recheck(root, path):
+    """Bypass the panel cache. Re-read local records after the slow native reads."""
+    parts = path.split("/")
+    if len(parts) not in (2, 3):
+        raise LookupError
+    child, digest = parts[:2]
+    inbox._scope(root, child)
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError
+    turn = inbox._identifier(parts[2]) if len(parts) == 3 else None
+    threads = read_threads(root)
+    if turn and idle_status(root) != {"state": "idle", "turn": turn}:
+        return {"state": "hold"}
+    # Optional display views can suppress a storage error. A notification must
+    # instead stop if we cannot establish who owns the unfinished work.
+    board = team.list_items(root, root)
+    git = {r["child"]: r for r in workspaces.entries(root) if r["child"]}
+    requests = inbox.list_items(root, include_claimant=True)
+    followups = recovery.current(root, threads, requests, board, git)
+    if _recovery_checks(root, threads, followups).get(child) != digest:
+        return {"state": "hold"}
+    return {"state": "idle", "turn": turn} if turn else {"state": "ready"}
+
+
 def snapshot(root, selected=None, *, include_catalog=False):
     selected = selected or root
     historical = selected != root
@@ -66,7 +109,13 @@ def snapshot(root, selected=None, *, include_catalog=False):
     git = workspaces.views(selected)
     board = team.views(selected)
     # Compute before applying per-turn display labels (e.g. accepted).
-    followups = [] if historical else recovery.plan(root, threads, requests, board, git)
+    followups, checks, problem = [], {}, ""
+    if not historical:
+        try:
+            followups = recovery.current(root, threads, requests, board, git)
+            checks = _recovery_checks(root, threads, followups)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            problem = "无法核对待恢复任务，请在主对话中检查巡检记录。"
     for task in threads:
         task["pending"] = pending.get(task["id"], 0)
         note = notes.get(task["id"], {})
@@ -106,7 +155,8 @@ def snapshot(root, selected=None, *, include_catalog=False):
             "threads": threads, "team": board, "synced": int(time.time()),
             "progress": status_note,
             "changeToken": None if historical else _change_token(root, version, status_note),
-            "recovery": followups, "probe": None if historical else wake.probe(root),
+            "recovery": followups, "recoveryChecks": checks, "recoveryProblem": problem,
+            "probe": None if historical else wake.probe(root),
             "idleWake": not historical, "probeTrace": not historical,
             "focus": context.get("focus", ""), "notes": context.get("notes", []),
             "files": context.get("files", [])}
@@ -143,8 +193,10 @@ class Panel:
         try:
             route, _, query = path.partition("?")
             kind, _, tid = route.partition("/")
-            if kind in ("probe", "wake", "idle") and not bound:
+            if kind in ("probe", "wake", "idle", "recheck") and not bound:
                 return 403, {"error": "仅支持已绑定主对话的原生侧栏。"}
+            if kind == "recheck" and path == route and not writing:
+                return 200, _recheck(self.root, tid)
             if path == "idle" and not writing:
                 return 200, idle_status(self.root)
             if kind == "idle" and path == route and not writing:
@@ -466,7 +518,7 @@ def main(argv=None):
         sys.exit()
     version = max(p.stat().st_mtime_ns for p in [Path(__file__), Path(records.__file__), Path(inbox.__file__),
                   Path(wake.__file__), Path(recovery.__file__), Path(progress.__file__),
-                  Path(team.__file__), Path(workspaces.__file__),
+                  Path(team.__file__), Path(workspaces.__file__), Path(__file__).with_name("patrol.py"),
                   Path(__file__).with_name("chat.py"), Path(__file__).with_name("threads.py")])
     state = Path(tempfile.gettempdir()) / f"codex-overview-{root}-{version}.json"
     if args.serve:

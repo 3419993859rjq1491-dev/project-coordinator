@@ -63,7 +63,7 @@ def independent_read(name, args):
         path = args.get("path")
         if path == "changes":
             return "changes"
-        if isinstance(path, str) and (path == "idle" or path.startswith("idle/")):
+        if isinstance(path, str) and (path == "idle" or path.startswith(("idle/", "recheck/"))):
             return "idle"
 
 

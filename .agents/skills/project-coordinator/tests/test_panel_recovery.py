@@ -10,9 +10,11 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import inbox
 import overview
+import patrol
 import progress
 import records
 import sidebar
+import team
 import wake
 
 
@@ -237,6 +239,102 @@ class PanelRecovery(unittest.TestCase):
         inbox.finish(*key, "done", "已补回执", actor=self.child)
         self.assertEqual(overview.snapshot(self.root)["recovery"], [])
         self.assertEqual(len(inbox.list_items(self.root)), 1)
+
+    def recovery_path(self):
+        self.submit()
+        inbox.claim(self.root, self.child, self.req, actor=self.child)
+        digest = overview.snapshot(self.root)["recoveryChecks"][self.child]
+        return f"recheck/{self.child}/{digest}"
+
+    def test_recheck_bound_to_current_panel_and_strictly_read_only(self):
+        path = self.recovery_path()
+        self.assertEqual(overview.snapshot(self.root, self.past)["recoveryChecks"], {})
+        args = dict(root=self.root, path=path)
+        before = {p: p.read_bytes() for p in records.DIRECTORY.iterdir() if p.is_file()}
+        def call(host, name="coordinator_read", **extra):
+            return self.app.call(name, {**args, **extra}, host)["_meta"]["panel"]
+        with patch.object(overview, "idle_status", side_effect=AssertionError):
+            for host in (None, self.past):
+                self.assertEqual(call(host)["status"], 403)
+            self.assertEqual(call(self.root), dict(status=200, body={"state": "ready"}))
+            self.assertEqual(call(self.root, "coordinator_update", body={})["status"], 404)
+            for invalid in (path + "?", path + "?project=" + self.past, path + "/bad",
+                            path + "/" + uid() + "/extra", path[:-1], path.replace(self.child, self.root)):
+                self.assertIn(call(self.root, path=invalid)["status"], (400, 404))
+            self.assertEqual(call(self.root, path=path.replace(self.child, uid()))["body"], {"state": "hold"})
+        self.assertEqual(before, {p: p.read_bytes() for p in records.DIRECTORY.iterdir() if p.is_file()})
+
+    def test_recheck_bypasses_cache_and_stops_on_changed_group_or_turn(self):
+        path = self.recovery_path()
+        panel = overview.Panel(self.root)
+        panel.dispatch("data")
+        for changes in (dict(status="paused"), dict(status="running"), dict(canReply=False),
+                        dict(lastTurnId=uid()), dict(parent=self.past)):
+            with self.subTest(changes=changes), patch.dict(self.task, changes):
+                self.assertEqual(panel.dispatch(path, bound=True), (200, {"state": "hold"}))
+        other = uid()
+        inbox.submit(self.root, self.child, self.turn, "新要求", other)
+        inbox.claim(self.root, self.child, other, actor=self.child)
+        self.assertEqual(panel.dispatch(path, bound=True), (200, {"state": "hold"}))
+        data = overview.snapshot(self.root)
+        self.assertCountEqual([i["action"] for i in data["recovery"]], ["resume", "wait"])
+        fresh = data["recoveryChecks"][self.child]
+        self.assertEqual(panel.dispatch(f"recheck/{self.child}/{fresh}", bound=True), (200, {"state": "ready"}))
+
+    def test_idle_recheck_reads_receipts_after_native_check(self):
+        prior = uid()
+        path = self.recovery_path() + "/" + prior
+        panel = overview.Panel(self.root)
+        idle = {"state": "idle", "turn": prior}
+        def complete(root):
+            inbox.finish(root, self.child, self.req, "done", "已完成", actor=self.child)
+            return idle
+        with patch.object(overview, "idle_status") as status:
+            status.return_value = idle
+            self.assertEqual(panel.dispatch(path, bound=True), (200, idle))
+            for answer in (dict(state="busy"), dict(state="hold"), dict(state="idle", turn=uid())):
+                status.return_value = answer
+                self.assertEqual(panel.dispatch(path, bound=True), (200, {"state": "hold"}))
+            status.side_effect = complete
+            self.assertEqual(panel.dispatch(path, bound=True), (200, {"state": "hold"}))
+
+    def test_review_round_and_owner_pause_invalidate_prior_check(self):
+        judge = uid()
+        rows = [self.task, dict(self.task, id=judge, lastTurnId=uid())]
+        panel = overview.Panel(self.root)
+        with patch.object(team, "read_threads", return_value=rows), \
+                patch.object(overview, "read_threads", side_effect=lambda root: [r.copy() for r in rows]):
+            team.add(self.root, self.root, "report", "报表", [self.child], judge)
+            team.transition(self.root, self.child, "report", "claim")
+            team.transition(self.root, self.child, "report", "submit", "初稿")
+            digest = overview.snapshot(self.root)["recoveryChecks"][judge]
+            path = f"recheck/{judge}/{digest}"
+            self.assertEqual(panel.dispatch(path, bound=True), (200, {"state": "ready"}))
+            with patch.dict(self.task, status="paused"):
+                self.assertEqual(panel.dispatch(path, bound=True), (200, {"state": "hold"}))
+            team.transition(self.root, judge, "report", "changes", "补测")
+            team.transition(self.root, self.child, "report", "submit", "第二稿")
+            self.assertEqual(panel.dispatch(path, bound=True), (200, {"state": "hold"}))
+
+    def test_patrol_reservation_and_read_failures_prevent_stale_notification(self):
+        path = self.recovery_path()
+        panel = overview.Panel(self.root)
+        with patch.object(patrol, "read_threads", return_value=[self.task]):
+            [item] = patrol.inspect(self.root)["items"]
+            patrol.inspect(self.root, reserve=item["token"])
+        self.assertEqual(panel.dispatch(path, bound=True), (200, {"state": "hold"}))
+        snapshot = overview.snapshot(self.root)
+        self.assertEqual(snapshot["recovery"][0]["action"], "review")
+        self.assertNotIn("reservation", str(snapshot["recovery"]))
+        current = f"recheck/{self.child}/" + snapshot["recoveryChecks"][self.child]
+        with patch.object(overview.workspaces, "entries", side_effect=OSError("private")):
+            self.assertEqual(panel.dispatch(current, bound=True)[0], 503)
+        (records.DIRECTORY / "patrol.sqlite3").write_bytes(b"unreadable")
+        snapshot = overview.snapshot(self.root)
+        self.assertTrue(snapshot["recoveryProblem"])
+        self.assertFalse(snapshot["recoveryChecks"])
+        self.assertEqual(snapshot["threads"][0]["id"], self.child)
+        self.assertEqual(panel.dispatch(current, bound=True)[0], 503)
 
     def test_progress_preserves_edits_and_never_follows_into_history(self):
         before = records.read(self.root)
