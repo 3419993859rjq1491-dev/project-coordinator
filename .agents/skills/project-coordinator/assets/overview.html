@@ -1495,6 +1495,8 @@ async function refresh(target=data?.root,force=false){
   stopChanges();
   syncing?.abort();
   const req=syncing=new AbortController();
+  // A read begun before the wait was registered can return an older probe.
+  const registered=idleWait?.id&&!idleWait.registration?idleWait:null;
   let failed=false;
   busy=true;clearTimeout(timer);$('sync').textContent='正在同步';$('project').disabled=true;
   try{
@@ -1516,7 +1518,8 @@ async function refresh(target=data?.root,force=false){
       for(const id of newTasks)if(!available.has(id))newTasks.delete(id);
       for(const id of available)if(!previous.has(id))newTasks.add(id);
     }
-    if(idleWait?.id&&idleWait.id===next.probe?.id&&next.probe.state!=='waiting')stopIdleWait('',null);
+    if(registered&&registered===idleWait&&next.root===registered.root&&
+       (next.probe?.id!==registered.id||next.probe.state!=='waiting'))stopIdleWait('',null);
     data=next;
     if(!data.historical)activeData=data;
     if(first){

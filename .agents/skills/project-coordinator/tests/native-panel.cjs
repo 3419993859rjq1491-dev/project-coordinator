@@ -722,6 +722,24 @@ async function run(){
       assert.equal((await readProbe()).state,'cancelled');
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
 
+      // Another view can end this wait and start a new one between snapshots.
+      await click('空闲后测试');
+      await wait('等待主对话完成 · 仅此页，最长 10 分钟');
+      const replaced=await readProbe(),replacement=randomUUID();
+      for(const body of [{id:replaced.id,wait:'cancelled'},{id:replacement,wait:'start'}]){
+        const response=await server.call('tools/call',{name:'coordinator_update',
+          arguments:{root,path:'probe',body}});
+        assert.equal(response._meta.panel.status,200);
+      }
+      await click('刷新概览');
+      await wait('结束上次等待');
+      assert.equal(await ui.getByRole('button',{name:'取消等待'}).count(),0);
+      assert.equal((await readProbe()).id,replacement);
+      await click('结束上次等待');
+      await wait('已取消等待，测试未发送。');
+      assert.deepEqual(updates('probe').at(-1),{id:replacement,wait:'cancelled'});
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+
       busyReads=1;
       await click('空闲后测试');
       await wait('取消等待');
@@ -772,7 +790,7 @@ async function run(){
     const changes=Array.from({length:unbound?1:2},()=>['request/'+second,'cancel/'+second]).flat();
     if(!unbound)changes.push('request/'+second);
     const expected=['chat/'+first,...changes,'chat/'+first,'record'];
-    if(!unbound)expected.push('cancel/'+second,...Array(9).fill('probe'));
+    if(!unbound)expected.push('cancel/'+second,...Array(11).fill('probe'));
     assert.deepEqual(calls.filter(c=>c.name==='coordinator_update').map(c=>c.arguments.path)
       .filter(path=>path!=='wake/'+second),expected);
     if(!unbound){
