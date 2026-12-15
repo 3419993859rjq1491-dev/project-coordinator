@@ -85,6 +85,83 @@ with TemporaryDirectory() as tmp:
     print(url)
     sys.stdin.read()
 `;
+async function checkDispatch(page,url){
+  const snapshot=await (await page.request.get(new URL('data',url).href)).json();
+  assert.deepEqual(await (await page.request.get(new URL('changes',url).href)).json(),
+    {root:snapshot.root,changeToken:snapshot.changeToken});
+  // Control only dispatch timing. Task history, Q&A and historical views use the fixture.
+  await page.clock.install({time:10000});
+  await page.clock.pauseAt(11000);
+  await page.addInitScript(snapshot=>{
+    const original=window.fetch.bind(window);
+    window.source=snapshot;
+    window.arrival=snapshot.threads.pop();
+    window.reads={data:0,changes:0};
+    window.fetch=async(path,options)=>{
+      if(path==='changes'){
+        window.reads.changes++;
+        if(window.hold)await new Promise(resolve=>{window.release=resolve});
+        return Response.json({root:window.otherRoot||snapshot.root,changeToken:snapshot.changeToken});
+      }
+      if(path==='data'||path==='data?project='+snapshot.root){
+        window.reads.data++;
+        return Response.json(snapshot);
+      }
+      return original(path,options);
+    };
+  },snapshot);
+  const advance=async(ms,data,changes)=>{
+    await page.clock.runFor(ms);
+    assert.deepEqual(await page.evaluate(()=>window.reads),{data,changes});
+  };
+  const visible=show=>page.evaluate(show=>{
+    Object.defineProperty(document,'hidden',{value:!show,configurable:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+  },show);
+  await page.goto(url);
+  const search=page.locator('#taskSearch'),draft=page.locator('#draft');
+  await search.fill('测试员');
+  await advance(2000,1,1);
+  await page.evaluate(()=>{window.source.changeToken='progress'});
+  await advance(2000,2,2);
+  assert.ok(await search.evaluate(el=>el===document.activeElement&&el.value==='测试员'));
+  await page.locator('.task').click();
+  await draft.fill('保留草稿');
+  await page.evaluate(()=>{
+    window.source.threads.push(window.arrival);
+    window.source.changeToken='dispatch';
+  });
+  await advance(2000,3,3);
+  assert.equal(await page.textContent('#title'),'当前任务');
+  assert.ok(await draft.evaluate(el=>el===document.activeElement&&el.value==='保留草稿'));
+  assert.equal(await page.textContent('#switchLabel'),'新任务 1');
+  assert.match(await page.locator('#threadPicker option').last().textContent(),/^新增 .*执行中任务/);
+  await page.selectOption('#threadPicker',snapshot.threads.at(-1).id);
+  assert.equal(await page.textContent('#switchLabel'),'切换任务');
+  await page.click('#tasks');
+  assert.equal(await search.inputValue(),'测试员');
+  await page.evaluate(()=>{window.otherRoot='wrong';window.source.changeToken='late'});
+  await advance(6000,3,4); // Invalid root backs off without a full sync.
+  await visible(false);
+  await advance(15000,3,4);
+  await page.evaluate(()=>{window.otherRoot='';window.hold=true});
+  await visible(true);
+  await advance(2000,4,5);
+  await page.selectOption('#project',{index:1});
+  await page.getByText('历史任务',{exact:true}).first().waitFor();
+  await page.evaluate(()=>{window.source.changeToken='stale';window.release()});
+  await advance(4000,4,5);
+  assert.equal(await page.inputValue('#project'),snapshot.projects[0].id);
+  await page.evaluate(()=>{delete window.source.changeToken});
+  await page.selectOption('#project',{index:0});
+  // An older service without tokens still refreshes at 12, 5 and 45 seconds.
+  await page.evaluate(()=>{window.source.probe={state:'pending'}});
+  await advance(12000,6,5);
+  await page.evaluate(()=>{window.source.probe=null;window.source.threads.pop()});
+  await advance(5000,7,5);
+  await advance(44999,7,5);
+  await advance(1,8,5);
+}
 async function run(){
   const proc=spawn('python',['-B','-X','utf8','-u','-c',fixture],
     {cwd:__dirname,windowsHide:true,stdio:['pipe','pipe','inherit']});
@@ -292,8 +369,11 @@ async function run(){
     await wait('已撤回');
     await wait('模拟回答2');
     await checkSize();
+    const postCount=posts.length;
+    await checkDispatch(page,url);
+    assert.equal(posts.length,postCount);
     assert.deepEqual(errors,[]);
-    console.log('PASS: Git snapshots, copy, search, paging, review, reopen, live Q&A, newline, inbox, withdraw, history, context, restore, drafts, quick switch, unread status, layout');
+    console.log('PASS: Git snapshots, copy, search, paging, review, reopen, live Q&A, newline, inbox, withdraw, history, context, restore, drafts, quick switch, unread status, layout, dispatch polling');
   }finally{
     if(browser)await browser.close();
     proc.stdin.end();

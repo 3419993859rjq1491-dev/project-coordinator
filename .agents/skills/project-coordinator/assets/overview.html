@@ -47,6 +47,7 @@ nav{position:sticky;top:var(--host-top);z-index:2;background:var(--bg);border-bo
 .tab small:empty{display:none}
 #context{margin-left:auto}
 #quickSwitch{cursor:pointer}
+#switchLabel.new{font-weight:600;color:var(--blue)}
 #quickSwitch:focus-within{outline:2px solid var(--blue);outline-offset:1px}
 #quickSwitch:has(#threadPicker:disabled){opacity:.5;cursor:default}
 #quickSwitch svg{width:13px;height:13px}
@@ -251,7 +252,7 @@ dialog .actions{justify-content:flex-end}
   <nav aria-label="项目导航">
     <button class="tab" id="tasks" aria-pressed="true" title="返回任务总览">总览 <small id="count"></small></button>
     <label class="tab" id="quickSwitch">
-      切换任务
+      <span id="switchLabel" role="status">切换任务</span>
       <span id="signal" role="status" hidden></span>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
       <select id="threadPicker" aria-label="切换任务" disabled></select>
@@ -359,6 +360,7 @@ const when=n=>new Date(n*1000).toLocaleString('zh-CN',{month:'numeric',day:'nume
 let data,selected=null,tab='tasks',busy=false,timer,historyRequest;
 const drafts=new Map(),historyById=new Map(),positions=new Map();
 const chats=new Map();
+const newTasks=new Set();
 const requests=new Map(),draftTurns=new Map();
 let adding=false;
 const draftStore=()=>adding?requests:drafts;
@@ -569,10 +571,13 @@ function taskActivity(id){
   return side.sending||side.value?.busy?'回复中':'';
 }
 function taskMenu(){
-  const picker=$('threadPicker'),signal=$('signal');
+  const picker=$('threadPicker'),signal=$('signal'),switchLabel=$('switchLabel');
+  const caption=newTasks.size?'新任务 '+newTasks.size:'切换任务';
+  if(switchLabel.textContent!==caption)switchLabel.textContent=caption;
+  switchLabel.classList.toggle('new',!!newTasks.size);
   const choices=data.threads.map(t=>{
     const status=taskActivity(t.id)||(t.pending?'有待办':labels[t.status]);
-    return [status+' · '+t.title,t.id];
+    return [(newTasks.has(t.id)?'新增 · ':'')+status+' · '+t.title,t.id];
   });
   const unread=data.threads.filter(t=>chats.get(t.id)?.unread&&!data.historical).length;
   const busy=data.threads.some(t=>taskActivity(t.id)==='回复中');
@@ -1328,6 +1333,8 @@ function render(entering=false){
   if(!data)return;
   const t=current();
   if(!t)selected=null;
+  if(t)newTasks.delete(t.id);
+  else if(tab==='tasks'&&!$('taskSearch').value.trim())newTasks.clear();
   for(const key of ['tasks','context'])$(key).setAttribute('aria-pressed',String(!t&&tab===key));
   projectMenu();threadTools(t);mainProgress();
   $('count').textContent=data.threads.length;
@@ -1353,12 +1360,40 @@ function render(entering=false){
     $('entries').replaceChildren(view);
   }
 }
+// The lightweight read never replaces the normal refresh timer. Older
+// services and historical views have no change token.
+let changeTimer,changeRequest;
+function stopChanges(){
+  clearTimeout(changeTimer);
+  changeRequest?.abort();
+}
+function watchChanges(backoff=false){
+  if(!document.hidden&&!busy&&data?.root&&data.root===data.active&&!data.historical&&
+      typeof data.changeToken==='string'&&data.changeToken)changeTimer=setTimeout(checkChanges,backoff?10000:2000);
+}
+async function checkChanges(){
+  if(document.hidden||busy)return;
+  const base=data,req=changeRequest=new AbortController();
+  try{
+    const res=await panelRequest('changes',{cache:'no-store',signal:AbortSignal.any([req.signal,AbortSignal.timeout(5000)])});
+    if(!res.ok)throw Error();
+    const info=await res.json();
+    if(req.signal.aborted||document.hidden||busy||data!==base)return;
+    if(info?.root!==base.root||typeof info.changeToken!=='string'||!info.changeToken)throw Error();
+    if(info.changeToken!==base.changeToken)return refresh();
+    watchChanges();
+  }catch{
+    if(!req.signal.aborted)watchChanges(true);
+  }
+}
 let syncing;
 $('project').onchange=()=>{leaveIdlePage();refresh($('project').value)};
 async function refresh(target=data?.root,force=false){
   if(busy&&!force&&target===data?.root)return;
+  stopChanges();
   syncing?.abort();
   const req=syncing=new AbortController();
+  let failed=false;
   busy=true;clearTimeout(timer);$('sync').textContent='正在同步';$('project').disabled=true;
   try{
     const url=target?'data?project='+encodeURIComponent(target):'data';
@@ -1372,6 +1407,12 @@ async function refresh(target=data?.root,force=false){
       stopPolling();historyRequest?.abort();historyRequest=null;
       selected=null;adding=false;folded.clear();
       panelLocation(tab==='context'?'#context':'');
+    }
+    if(first||next.historical)newTasks.clear();
+    else if(changed){
+      const previous=new Set(data.threads.map(t=>t.id)),available=new Set(next.threads.map(t=>t.id));
+      for(const id of newTasks)if(!available.has(id))newTasks.delete(id);
+      for(const id of available)if(!previous.has(id))newTasks.add(id);
     }
     data=next;
     if(!data.historical)activeData=data;
@@ -1387,12 +1428,14 @@ async function refresh(target=data?.root,force=false){
     $('error').hidden=true;
   }catch{
     if(req.signal.aborted)return;
+    failed=true;
     if(data)$('project').value=data.root;
     $('sync').textContent='未同步';$('error').hidden=false;
     $('error').textContent=(data?'当前显示上次记录。':'')+'请刷新，或在主对话说“打开概览”。';
   }finally{
     if(req.signal.aborted)return;
     busy=false;$('project').disabled=false;
+    watchChanges(failed);
     if(!document.hidden)timer=setTimeout(refresh,data?.probe?.state==='pending'?5000:
       data?.progress?.state==='working'||data?.threads.some(t=>['running','unknown'].includes(t.status))?12000:45000);
   }
@@ -1409,6 +1452,7 @@ $('original').replaceWith(copyThread);
 $('refresh').append(icon('refresh'));$('refresh').onclick=()=>refresh();
 document.addEventListener('visibilitychange',()=>{
   clearTimeout(timer);
+  stopChanges();
   if(document.hidden){
     idlePage++;
     stopPolling();

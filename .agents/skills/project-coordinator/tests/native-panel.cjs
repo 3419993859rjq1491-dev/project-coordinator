@@ -69,13 +69,20 @@ class FakeFork:
     def close(self):
         pass
 chat.Fork = FakeFork
+dispatched = False
 def threads(project):
+    global dispatched
     if project == '${past}': return []
     assert project == root
-    return [dict(id=key, title=name, parent=root, path='/test/'+key,
+    rows = [dict(id=key, title=name, parent=root, path='/test/'+key,
                  status='paused' if key == '${paused}' else 'done',
                  updated=42, lastTurnId=turns[key], canReply=True, messages=[])
-            for key,name in tasks.items()]
+            for key,name in tasks.items() if dispatched or key != '${missing}']
+    if not dispatched:
+        # A dispatch racing the initial snapshot must surface on the next poll.
+        dispatched = True
+        progress.publish(root, '已核对面板进度', 'working')
+    return rows
 def history(project, task, cursor=None):
     assert project == root and task in tasks and cursor is None
     return dict(id=task, messages=[dict(id=task, role='agent', text=tasks[task]+'的公开回复')],
@@ -91,7 +98,7 @@ with TemporaryDirectory() as tmp:
     import progress
     records.record_path(root).write_text(json.dumps(dict(name='面板测试', focus='原目标')), encoding='utf-8')
     records.record_path('${past}').write_text(json.dumps(dict(name='归档样例')), encoding='utf-8')
-    progress.publish(root, '已核对面板进度', 'working')
+    progress.publish(root, '正在派工', 'working')
     inbox.submit(root, '${first}', turns['${first}'], '仅供恢复检查的要求', '${claimed}')
     inbox.claim(root, '${first}', '${claimed}', actor='${first}')
     stalled = str(uuid.uuid4())
@@ -377,7 +384,9 @@ async function run(){
     const picker=ui.getByRole('dialog',{name:'选择本地项目'});
     if(unbound)await picker.waitFor();else await wait('首项');
     assert.equal(await page.evaluate(()=>document.activeElement.tagName),'INPUT');
-    assert.equal(await ui.locator('html').evaluate(el=>el.style.getPropertyValue('--host-bottom')),'80px');
+    // The picker can paint before Edge delivers the frame's first resize.
+    const frame=await (await page.locator('iframe').elementHandle()).contentFrame();
+    await frame.waitForFunction(()=>document.documentElement.style.getPropertyValue('--host-bottom')==='80px');
     if(unbound){
       assert.ok(await ui.locator('main').evaluate(el=>el.inert));
       await picker.getByRole('button',{name:/^面板测试/}).click();
@@ -388,6 +397,9 @@ async function run(){
     const mainProgress=ui.locator('#mainProgress');
     const checkProgress=()=>mainProgress.filter({hasText:'已核对面板进度'}).waitFor({state:'visible'});
     await checkProgress();
+    assert.ok(calls.some(c=>c.name==='coordinator_read'&&c.arguments.path==='changes'&&c.arguments.root===root));
+    assert.equal(await ui.locator('.task').count(),4);
+    if(!unbound)assert.equal(await page.evaluate(()=>document.activeElement.tagName),'INPUT');
     const probe=ui.getByRole('button',{name:'测试唤醒',exact:true});
     const recovery=ui.locator('#recoveryList');
     const notify=recovery.getByRole('button',{name:'通知总管核查',exact:true});
