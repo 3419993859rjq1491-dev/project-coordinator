@@ -24,7 +24,7 @@ def git_data(status):
         base='abcd1234'*5, status=status, checked=1700000000,
         changed=3 if status=='dirty' else n, ahead=2 if status=='dirty' else n,
         behind=0 if status=='dirty' else n)
-workspaces.views = lambda project: ({one:git_data('dirty'),
+workspaces.checked_views = lambda project: ({one:git_data('dirty'),
     **{key:git_data(status) for key,status in samples.items()}} if project==root else {})
 def threads(project):
     rows = [dict(id=one if project==root else two, parent=project, path='/test',

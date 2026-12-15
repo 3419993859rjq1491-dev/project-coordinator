@@ -336,6 +336,28 @@ class PanelRecovery(unittest.TestCase):
         self.assertEqual(snapshot["threads"][0]["id"], self.child)
         self.assertEqual(panel.dispatch(current, bound=True)[0], 503)
 
+    def test_recovery_stops_on_partial_data_without_hiding_other_records(self):
+        self.recovery_path()
+        for source, name, label in ((overview.workspaces, "entries", "工作树记录"),
+                                    (team, "list_items", "团队任务池")):
+            with self.subTest(source=name), patch.object(source, name, side_effect=OSError("private")):
+                data = overview.snapshot(self.root)
+                self.assertEqual(data["threads"][0]["pending"], 1)
+                self.assertIn(label, data["recoveryProblem"])
+                self.assertNotIn("private", data["recoveryProblem"])
+                self.assertFalse(data["recoveryChecks"])
+                self.assertFalse(data["recovery"])
+
+    def test_snapshot_tracks_receipts_completed_during_native_scan(self):
+        self.recovery_path()
+        def complete(root):
+            inbox.finish(root, self.child, self.req, "done", "已完成", actor=self.child)
+            return [self.task.copy()]
+        with patch.object(overview, "read_threads", side_effect=complete):
+            snapshot = overview.snapshot(self.root)
+        self.assertFalse(snapshot["recoveryChecks"])
+        self.assertEqual(snapshot["threads"][0]["pending"], 0)
+
     def test_progress_preserves_edits_and_never_follows_into_history(self):
         before = records.read(self.root)
         progress.publish(self.past, "历史进度", "done")

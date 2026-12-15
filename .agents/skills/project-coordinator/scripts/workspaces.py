@@ -63,10 +63,15 @@ def entries(root):
             "FROM worktrees WHERE root=? ORDER BY task", (root,))]
 
 
+def checked_views(root):
+    """Strip internal fields while allowing recovery callers to detect read errors."""
+    return {row["child"]: {k: v for k, v in row.items() if k not in ("task", "child", "established")}
+            for row in entries(root) if row["child"] and row["checked"]}
+
+
 def views(root):
     try:
-        return {row["child"]: {k: v for k, v in row.items() if k not in ("task", "child", "established")}
-                for row in entries(root) if row["child"] and row["checked"]}
+        return checked_views(root)
     except (OSError, sqlite3.Error, ValueError):
         # Git metadata is optional. Preserve access to conversations and the inbox.
         return {}

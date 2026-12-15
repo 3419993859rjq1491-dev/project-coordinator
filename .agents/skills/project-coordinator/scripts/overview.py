@@ -28,6 +28,7 @@ from chat import Chat, ChatError, validate
 from threads import PROJECT, idle_status, read_conversation, read_threads
 
 PAGE = Path(__file__).resolve().parents[1] / "assets" / "overview.html"
+_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError, sqlite3.Error)
 
 
 def _change_token(root, version, note):
@@ -93,12 +94,6 @@ def snapshot(root, selected=None, *, include_catalog=False):
     # scan must remain visible to the next lightweight check.
     status_note = None if historical else progress.latest(root)
     notes = context.get("threads", {})
-    pending = {}
-    requests = [] if historical else inbox.list_items(root, include_claimant=True)
-    for request in requests:
-        if request["state"] in ("queued", "received", "blocked"):
-            tid = request["threadId"]
-            pending[tid] = pending.get(tid, 0) + 1
     offline = False
     try:
         threads = read_threads(selected)
@@ -106,15 +101,34 @@ def snapshot(root, selected=None, *, include_catalog=False):
         if not historical:
             raise
         threads, offline = [], True
-    git = workspaces.views(selected)
-    board = team.views(selected)
+    # Keep the readable parts of a project visible, but never interpret a
+    # missing source as evidence that it is safe to resume a task.
+    unavailable = []
+    try:
+        git = workspaces.checked_views(selected)
+    except _READ_ERRORS:
+        git = {}
+        unavailable.append("工作树记录")
+    try:
+        board = team.list_items(selected, selected)
+    except _READ_ERRORS:
+        board = []
+        unavailable.append("团队任务池")
+    pending = {}
+    requests = [] if historical else inbox.list_items(root, include_claimant=True)
+    for request in requests:
+        if request["state"] in ("queued", "received", "blocked"):
+            tid = request["threadId"]
+            pending[tid] = pending.get(tid, 0) + 1
     # Compute before applying per-turn display labels (e.g. accepted).
     followups, checks, problem = [], {}, ""
-    if not historical:
+    if not historical and unavailable:
+        problem = "无法读取" + "、".join(unavailable) + "，暂时无法核对待恢复任务。"
+    elif not historical:
         try:
             followups = recovery.current(root, threads, requests, board, git)
             checks = _recovery_checks(root, threads, followups)
-        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        except _READ_ERRORS:
             problem = "无法核对待恢复任务，请在主对话中检查巡检记录。"
     for task in threads:
         task["pending"] = pending.get(task["id"], 0)
