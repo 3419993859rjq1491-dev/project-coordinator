@@ -57,6 +57,41 @@ class IdleTests(unittest.TestCase):
         current["items"].insert(0, dict(type="userMessage", content=[]))
         self.assertFalse(threads.probe_started_turn("root", "1", "abc"))
 
+    def test_busy_native_shape_and_ambiguous_end_times(self):
+        # A separate app-server returns no threadId and an unfinished interrupted
+        # turn for this running desktop coordinator.
+        busy = turn(2, status="interrupted", completedAt=None, itemsView="summary")
+        self.call.return_value = {"data": [busy]}
+        self.assertEqual(threads.idle_status("root"), {"state": "busy"})
+        for change in (dict(threadId="elsewhere"), dict(completedAt=True),
+                       dict(completedAt=100), dict(completedAt="103")):
+            record = turn(2, status="completed", completedAt=103)
+            record.update(change)
+            self.call.return_value = {"data": [record]}
+            self.assertEqual(threads.idle_status("root"), {"state": "hold"})
+
+    def test_only_the_opening_message_after_completion_can_prove_idle_startup(self):
+        marker = dict(type="text", text="项目总管唤醒测试（主对话 root，测试编号 abc）。")
+        msg = dict(type="userMessage", content=[marker])
+        old = turn(1, status="completed", completedAt=102)
+        current = turn(2, status="interrupted", completedAt=None, items=[msg])
+        self.call.return_value = {"data": [current, old]}
+        self.assertTrue(threads.probe_started_turn("root", "1", "abc"))
+        for before, after in (
+            (dict(completedAt=True), {}),
+            (dict(status="interrupted"), {}),
+            (dict(completedAt=103), {}),
+            (dict(threadId="other"), {}),
+            ({}, dict(threadId="other")),
+            ({}, dict(startedAt=None)),
+            ({}, dict(items=[reply("已开始"), msg])),
+            ({}, dict(items=[dict(msg, content=[dict(type="text", text="其他消息"), marker])])),
+            ({}, dict(items=[dict(msg, content=[]), msg])),
+        ):
+            with self.subTest(before=before, after=after):
+                self.call.return_value = {"data": [dict(current, **after), dict(old, **before)]}
+                self.assertFalse(threads.probe_started_turn("root", "1", "abc"))
+
 
 class HistoryTests(unittest.TestCase):
     def setUp(self):

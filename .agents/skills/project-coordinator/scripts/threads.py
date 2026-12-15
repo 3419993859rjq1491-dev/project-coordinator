@@ -126,12 +126,19 @@ def latest_turn(call, thread_id):
     return turn, can_reply
 
 
+def _completed_at(turn):
+    started, ended = turn.get("startedAt"), turn.get("completedAt")
+    if (turn.get("status") == "completed" and type(ended) is int and ended > 0
+            and (started is None or type(started) is int and 0 < started <= ended)):
+        return ended
+
+
 def idle_status(root):
     """A separate app-server may see an unfinished desktop turn as interrupted."""
     with _server() as call:
-        turn, ended = latest_turn(call, root)
-    if turn.get("threadId", root) == root and turn.get("id"):
-        if ended and turn.get("status") == "completed":
+        turn, _ = latest_turn(call, root)
+    if turn.get("threadId", root) == root and isinstance(turn.get("id"), str) and turn["id"]:
+        if _completed_at(turn):
             return {"state": "idle", "turn": turn["id"]}
         if (turn.get("status") in ("inProgress", "interrupted")
                 and turn.get("startedAt") and turn.get("completedAt") is None):
@@ -148,14 +155,23 @@ def probe_started_turn(root, prior, probe_id):
     if len(turns) != 2:
         return False
     current, previous = turns
-    if (previous.get("id") != prior or previous.get("status") != "completed"
-            or not previous.get("completedAt") or not current.get("id")
+    ended = _completed_at(previous)
+    started = current.get("startedAt")
+    if (previous.get("id") != prior or not ended or type(started) is not int or started < ended
+            or not isinstance(current.get("id"), str) or not current["id"]
             or current["id"] == prior or any(t.get("threadId", root) != root for t in turns)):
         return False
-    first = next((i for i in current.get("items", []) if i.get("type") == "userMessage"), {})
+    # A user can steer an already running turn. Only its opening message and
+    # opening text block can establish that this probe initiated the turn.
+    items = current.get("items")
+    if not items or items[0].get("type") != "userMessage":
+        return False
+    parts = items[0].get("content")
+    if not parts or parts[0].get("type") != "text":
+        return False
     prefix = f"项目总管唤醒测试（主对话 {root}，测试编号 {probe_id}）"
-    return any(c.get("type") == "text" and str(c.get("text")).startswith(prefix)
-               for c in first.get("content", []))
+    text = parts[0].get("text")
+    return isinstance(text, str) and text.startswith(prefix)
 
 
 def _summary(call, row, info):
