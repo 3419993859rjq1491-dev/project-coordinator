@@ -167,6 +167,42 @@ class RecoveryTests(unittest.TestCase):
             patrol.inspect(self.root, release=handle)
             self.assertEqual(recovery.current(*args)[0]["action"], "resume")
 
+    def test_queued_reservation_for_same_member_blocks_resume_until_transition(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(records, "DIRECTORY", Path(folder)), \
+                patch.object(patrol, "read_threads", return_value=[self.worker]):
+            inbox.submit(self.root, self.owner, self.turn, "私有内容", self.key)
+            [entry] = patrol.inspect(self.root)["items"]
+            patrol.inspect(self.root, reserve=entry["token"])
+            rows = [self.worker, self.judge]
+
+            def current(task):
+                requests = inbox.list_items(self.root, include_claimant=True)
+                return recovery.current(self.root, rows, requests, [task], {})
+
+            with self.assertRaises(KeyError):
+                current(self.task)  # Never guess a missing round for a live task.
+            job = dict(self.task, round=0)
+            [waiting] = current(job)
+            self.assertEqual((waiting["source"], waiting["action"]), ("team", "wait"))
+            inbox.cancel(self.root, self.owner, self.key)
+            self.assertEqual(current(job)[0]["action"], "resume")
+
+    def test_cli_excludes_a_receipt_closed_during_native_read(self):
+        out = StringIO()
+        key = self.root, self.owner, self.key
+
+        def scan(root):
+            inbox.finish(*key, "done", "补回执", actor=self.owner)
+            return [self.worker]
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(records, "DIRECTORY", Path(folder)), \
+                patch.dict(os.environ, CODEX_THREAD_ID=self.root), \
+                patch.object(recovery, "read_threads", side_effect=scan), redirect_stdout(out):
+            inbox.submit(self.root, self.owner, self.turn, "私有内容", self.key)
+            inbox.claim(*key, actor=self.owner)
+            recovery.main([])
+            self.assertEqual(json.loads(out.getvalue()), [])
+
     def test_cli_does_not_treat_an_unreadable_ledger_as_an_empty_ledger(self):
         err, out = StringIO(), StringIO()
         with tempfile.TemporaryDirectory() as folder, patch.object(records, "DIRECTORY", Path(folder)), \
