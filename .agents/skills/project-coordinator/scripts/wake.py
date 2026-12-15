@@ -25,6 +25,7 @@ def _read(query, *args):
         return None
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
+        db.execute("BEGIN")  # Keep the probe and its idle evidence in one snapshot.
         return query(db, *args)
 
 
@@ -124,30 +125,78 @@ def views(root, child):
     return _read(_queued, root, child) or {}
 
 
-def start_probe(root, probe_id, *, idle_turn=None):
+def _column(db, table, name, kind):
+    """Only migrate legacy tables on writes, with fixed names from this module."""
+    if not any(r["name"] == name for r in db.execute(f"PRAGMA table_info({table})")):
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+
+
+def _reserve_probe(db, root, probe_id, now):
+    db.execute("""CREATE TABLE IF NOT EXISTS wake_probes (
+        root TEXT NOT NULL, id TEXT NOT NULL, created INTEGER NOT NULL,
+        confirmed INTEGER, wait_state TEXT, PRIMARY KEY(root, id))""")
+    current = _probe(db, root, now)
+    if current and current["state"] in ("waiting", "pending"):
+        raise inbox.Conflict("已有测试正在等待空闲或确认。")
+    try:
+        db.execute("INSERT INTO wake_probes(root,id,created) VALUES(?,?,?)",
+                   (root, probe_id, now))
+    except sqlite3.IntegrityError as exc:
+        raise inbox.Conflict("此测试编号已使用。") from exc
+
+
+def wait_probe(root, probe_id):
+    """Record the panel's one-time wait. Readers never arm or resume it."""
     inbox._identifier(root)
     inbox._identifier(probe_id)
+    with inbox._write(create=True) as db:
+        now = int(time.time())
+        _reserve_probe(db, root, probe_id, now)
+        _column(db, "wake_probes", "wait_state", "TEXT")
+        db.execute("UPDATE wake_probes SET wait_state='waiting' WHERE root=? AND id=?",
+                   (root, probe_id))
+        return _probe(db, root, now)
+
+
+def _require_wait(db, root, probe_id, now):
+    current = _probe(db, root, now)
+    if not current or current["id"] != probe_id or current["state"] != "waiting":
+        raise inbox.Conflict("没有对应的有效空闲等待。")
+
+
+def end_wait(root, probe_id, state):
+    inbox._identifier(root)
+    inbox._identifier(probe_id)
+    if state not in ("cancelled", "unavailable"):
+        raise ValueError("空闲等待只能取消或标记为不可用。")
+    with inbox._write() as db:
+        now = int(time.time())
+        _require_wait(db, root, probe_id, now)
+        db.execute("UPDATE wake_probes SET wait_state=? WHERE root=? AND id=?",
+                   (state, root, probe_id))
+        return _probe(db, root, now)
+
+
+def start_probe(root, probe_id, *, idle_turn=None, waiting=False):
+    inbox._identifier(root)
+    inbox._identifier(probe_id)
+    if type(waiting) is not bool or (waiting and idle_turn is None):
+        raise ValueError("从等待状态发送测试需要核对空闲轮次。")
     if idle_turn is not None:
         inbox._identifier(idle_turn)
-    with inbox._write(create=True) as db:
-        db.execute("""CREATE TABLE IF NOT EXISTS wake_probes (
-            root TEXT NOT NULL, id TEXT NOT NULL, created INTEGER NOT NULL,
-            confirmed INTEGER, PRIMARY KEY(root, id))""")
+    with inbox._write(create=not waiting) as db:
         now = int(time.time())
-        # All panels and both test buttons share one confirmation slot per root.
-        current = _probe(db, root, now)
-        if current and current["state"] == "pending":
-            raise inbox.Conflict("已有测试正在等待确认。")
+        if waiting:
+            _require_wait(db, root, probe_id, now)
+            # Start a fresh confirmation window without releasing the reserved ID.
+            db.execute("UPDATE wake_probes SET created=?, wait_state=NULL WHERE root=? AND id=?",
+                       (now, root, probe_id))
+        else:
+            _reserve_probe(db, root, probe_id, now)
         if idle_turn is not None:
             db.execute("""CREATE TABLE IF NOT EXISTS idle_probes (
                 root TEXT NOT NULL, id TEXT NOT NULL, prior TEXT NOT NULL,
-                observed INTEGER, cancelled INTEGER, PRIMARY KEY(root, id))""")
-        try:
-            db.execute("INSERT INTO wake_probes(root,id,created) VALUES(?,?,?)",
-                       (root, probe_id, now))
-        except sqlite3.IntegrityError as exc:
-            raise inbox.Conflict("此测试编号已使用。") from exc
-        if idle_turn is not None:
+                observed INTEGER, cancelled INTEGER, delivery TEXT, PRIMARY KEY(root, id))""")
             db.execute("INSERT INTO idle_probes(root,id,prior) VALUES(?,?,?)",
                        (root, probe_id, idle_turn))
         return _probe(db, root, now)
@@ -156,21 +205,26 @@ def start_probe(root, probe_id, *, idle_turn=None):
 def _probe(db, root, now):
     if not _exists(db, "wake_probes"):
         return None
-    row = db.execute("""SELECT id, created, confirmed FROM wake_probes
+    record = db.execute("""SELECT * FROM wake_probes
         WHERE root=? ORDER BY rowid DESC LIMIT 1""", (root,)).fetchone()
-    if not row:
+    if not record:
         return None
-    row = dict(row)
+    row = {key: record[key] for key in ("id", "created", "confirmed")}
+    expired = now - row["created"] >= _PROBE_TTL
+    if "wait_state" in record.keys() and record["wait_state"]:
+        state = record["wait_state"]
+        return dict(row, state="wait_expired" if state == "waiting" and expired else state)
     if _exists(db, "idle_probes"):
         evidence = db.execute("SELECT * FROM idle_probes WHERE root=? AND id=?",
                               (root, row["id"])).fetchone()
         if evidence:
             row.update(idleTurn=evidence["prior"], newTurn=bool(evidence["observed"]))
+            if "delivery" in evidence.keys() and evidence["delivery"]:
+                row["delivery"] = evidence["delivery"]
             if "cancelled" in evidence.keys() and evidence["cancelled"] is not None:
                 return dict(row, state="cancelled")
     if row["confirmed"] is not None:
         return dict(row, state="confirmed")
-    expired = now - row["created"] >= _PROBE_TTL
     return dict(row, state="expired" if expired else "pending")
 
 
@@ -186,12 +240,31 @@ def cancel_probe(root, probe_id):
         now = int(time.time())
         current = _probe(db, root, now)
         if (not current or current["id"] != probe_id or current["state"] != "pending"
-                or not current.get("idleTurn")):
+                or not current.get("idleTurn") or current.get("delivery")):
             raise inbox.Conflict("没有可取消的空闲唤醒测试。")
-        # Migrate only on a valid cancellation, never on a read-only status check.
-        if not any(r["name"] == "cancelled" for r in db.execute("PRAGMA table_info(idle_probes)")):
-            db.execute("ALTER TABLE idle_probes ADD COLUMN cancelled INTEGER")
+        _column(db, "idle_probes", "cancelled", "INTEGER")
         db.execute("UPDATE idle_probes SET cancelled=? WHERE root=? AND id=?", (now, root, probe_id))
+        return _probe(db, root, now)
+
+
+def delivery(root, probe_id, outcome):
+    """Save a host acknowledgement, never manufacture a coordinator receipt."""
+    inbox._identifier(root)
+    inbox._identifier(probe_id)
+    if outcome not in ("accepted", "unknown"):
+        raise ValueError("请核对宿主发送结果。")
+    with inbox._write() as db:
+        now = int(time.time())
+        current = _probe(db, root, now)
+        if (not current or current["id"] != probe_id or not current.get("idleTurn")
+                or current["state"] not in ("pending", "confirmed")):
+            raise inbox.Conflict("没有对应的有效空闲测试。")
+        if current["state"] == "confirmed" or current.get("delivery") == outcome:
+            return current
+        if current.get("delivery"):
+            raise inbox.Conflict("本次测试的发送结果已登记。")
+        _column(db, "idle_probes", "delivery", "TEXT")
+        db.execute("UPDATE idle_probes SET delivery=? WHERE root=? AND id=?", (outcome, root, probe_id))
         return _probe(db, root, now)
 
 
@@ -200,9 +273,11 @@ def confirm(root, probe_id):
     inbox._identifier(probe_id)
     # Never hold the inbox write lock while waiting for a native read.
     pending = probe(root)
+    if (not pending or pending["id"] != probe_id
+            or pending["state"] not in ("pending", "confirmed")):
+        raise inbox.Conflict("当前主对话没有这项有效的唤醒测试。")
     observed = False
-    if (pending and pending["id"] == probe_id and pending["state"] == "pending"
-            and pending.get("idleTurn")):
+    if pending["state"] == "pending" and pending.get("idleTurn"):
         try:
             observed = threads.probe_started_turn(root, pending["idleTurn"], probe_id)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
