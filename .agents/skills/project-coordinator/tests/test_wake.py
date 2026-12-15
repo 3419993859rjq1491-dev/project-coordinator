@@ -77,6 +77,39 @@ class WakeTests(unittest.TestCase):
         with self.assertRaises(inbox.Conflict):
             wake.begin(*self.key, uid())
 
+    def test_is_sending_only_reads_latest_queued_unexpired_attempt(self):
+        first, second = uid(), uid()
+        self.assertFalse(wake.is_sending(*self.key, first))
+        self.assertFalse(self.folder.exists())
+        self.submit()
+        before = inbox._path().read_bytes()
+        self.assertFalse(wake.is_sending(*self.key, first))
+        self.assertEqual(before, inbox._path().read_bytes())
+        wake.begin(*self.key, first)
+        self.assertTrue(wake.is_sending(*self.key, first))
+        for i in range(4):
+            wrong = [*self.key, first]
+            wrong[i] = uid()
+            self.assertFalse(wake.is_sending(*wrong))
+        self.assertFalse(wake.is_sending(self.root, self.root, self.request, first))
+        self.assertFalse(wake.is_sending(*self.key, "bad"))
+        wake.finish(*self.key, first, "failed")
+        self.assertFalse(wake.is_sending(*self.key, first))
+        wake.begin(*self.key, second)
+        self.assertFalse(wake.is_sending(*self.key, first))
+        self.now += 44
+        self.assertTrue(wake.is_sending(*self.key, second))
+        self.now += 1
+        self.assertFalse(wake.is_sending(*self.key, second))
+        third = uid()
+        wake.begin(*self.key, third)
+        self.assertTrue(wake.is_sending(*self.key, third))
+        self.now -= 1  # Even a clock correction cannot resurrect the old attempt.
+        self.assertFalse(wake.is_sending(*self.key, second))
+        self.now += 1
+        inbox.cancel(*self.key)
+        self.assertFalse(wake.is_sending(*self.key, third))
+
     def test_concurrent_panels_send_at_most_once(self):
         self.submit()
         barrier = Barrier(2)
@@ -94,6 +127,7 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(attempts.count(None), 1)
         winner = next(a for a in attempts if a)
         item = inbox.claim(*self.key, actor=self.child)
+        self.assertFalse(wake.is_sending(*self.key, winner))
         wake.finish(*self.key, winner, "sent")
         self.assertEqual(wake.views(self.root, self.child), {})
         self.assertEqual(inbox.list_items(self.root), [item])
@@ -153,6 +187,9 @@ class WakeTests(unittest.TestCase):
         original = self.submit()
         earlier, current, other = uid(), uid(), uid()
         wake.start_probe(self.root, earlier)
+        with self.assertRaises(inbox.Conflict):
+            wake.start_probe(self.root, current)
+        wake.confirm(self.root, earlier)
         row = wake.start_probe(self.root, current)
         self.assertEqual(row, wake.probe(self.root))
         self.assertEqual(row["state"], "pending")
@@ -171,6 +208,92 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(wake.confirm(self.root, current), confirmed)
         self.assertEqual(inbox.list_items(self.root), [original])
         self.assertEqual(wake.views(self.root, self.child), {})
+
+    def test_concurrent_immediate_and_idle_probes_share_one_pending_slot(self):
+        barrier = Barrier(2)
+
+        def start(idle):
+            barrier.wait(timeout=5)
+            try:
+                return wake.start_probe(self.root, uid(), idle_turn=idle)
+            except inbox.Conflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(start, [None, self.turn]))
+        self.assertEqual(results.count(None), 1)
+        pending = next(row for row in results if row)
+        for idle in (None, self.turn):
+            with self.assertRaises(inbox.Conflict):
+                wake.start_probe(self.root, uid(), idle_turn=idle)
+        self.assertEqual(wake.probe(self.root), pending)
+        self.assertEqual(wake.start_probe(self.child, uid())["state"], "pending")
+
+    def test_cancel_only_current_pending_idle_probe_and_keep_id_reserved(self):
+        immediate, probe = uid(), uid()
+        wake.start_probe(self.root, immediate)
+        with self.assertRaises(inbox.Conflict):
+            wake.cancel_probe(self.root, immediate)
+        wake.confirm(self.root, immediate)
+        started = wake.start_probe(self.root, probe, idle_turn=self.turn)
+        for args in [(self.child, probe), (self.root, uid()), (self.root, immediate)]:
+            with self.assertRaises(inbox.Conflict):
+                wake.cancel_probe(*args)
+        self.assertEqual(wake.probe(self.root), started)
+        cancelled = wake.cancel_probe(self.root, probe)
+        self.assertEqual(cancelled, dict(started, state="cancelled"))
+        with self.assertRaises(inbox.Conflict):
+            wake.cancel_probe(self.root, probe)
+        with self.assertRaises(inbox.Conflict):
+            wake.confirm(self.root, probe)
+        with self.assertRaises(inbox.Conflict):
+            wake.start_probe(self.root, probe, idle_turn=self.turn)
+        self.now += 600
+        self.assertEqual(wake.probe(self.root), cancelled)
+        later = uid()
+        wake.start_probe(self.root, later, idle_turn=self.turn)
+        self.now += 600
+        with self.assertRaises(inbox.Conflict):
+            wake.cancel_probe(self.root, later)
+        self.assertEqual(wake.probe(self.root)["state"], "expired")
+
+    def test_late_confirmation_cannot_override_cancellation_or_next_probe(self):
+        for replace in (False, True):
+            probe = uid()
+            wake.start_probe(self.root, probe, idle_turn=self.turn)
+
+            def race(*_):
+                wake.cancel_probe(self.root, probe)
+                if replace:
+                    wake.start_probe(self.root, uid())
+                return True
+
+            with patch.object(wake.threads, "probe_started_turn", side_effect=race):
+                with self.assertRaises(inbox.Conflict):
+                    wake.confirm(self.root, probe)
+            current = wake.probe(self.root)
+            self.assertEqual(current["state"], "pending" if replace else "cancelled")
+            self.assertIsNone(current["confirmed"])
+
+    def test_legacy_idle_probe_remains_readable_and_cancellable(self):
+        probe = uid()
+        with inbox._write(create=True) as db:
+            db.execute("""CREATE TABLE idle_probes (
+                root TEXT NOT NULL, id TEXT NOT NULL, prior TEXT NOT NULL,
+                observed INTEGER, PRIMARY KEY(root, id))""")
+        started = wake.start_probe(self.root, probe, idle_turn=self.turn)
+        before = inbox._path().read_bytes()
+        self.assertEqual(wake.probe(self.root), started)
+        self.assertEqual(before, inbox._path().read_bytes())
+        self.assertEqual(wake.cancel_probe(self.root, probe)["state"], "cancelled")
+        later = uid()
+        wake.start_probe(self.root, later, idle_turn=self.turn)
+        with patch.object(wake.threads, "probe_started_turn", return_value=True):
+            confirmed = wake.confirm(self.root, later)
+        with self.assertRaises(inbox.Conflict):
+            wake.cancel_probe(self.root, later)
+        self.assertEqual(wake.probe(self.root), confirmed)
+        self.assertTrue(confirmed["newTurn"])
 
     def cli(self, actor, *args):
         out = StringIO()

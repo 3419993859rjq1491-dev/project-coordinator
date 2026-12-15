@@ -143,6 +143,44 @@ class PanelRecovery(unittest.TestCase):
         self.assertEqual(wake.probe(self.root)["idleTurn"], prior)
         self.assertEqual(wake.views(self.root, self.child)[self.req]["state"], "sending")
 
+    @patch.object(overview, "idle_status")
+    def test_final_idle_read_observes_withdrawal_during_native_check(self, status):
+        self.submit()
+        panel, attempt = overview.Panel(self.root), uid()
+        key = self.root, self.child, self.req
+        wake.begin(*key, attempt)
+        path = f"idle/{self.child}/{self.req}/{attempt}"
+        self.assertEqual(panel.dispatch(path)[0], 403)
+        self.assertEqual(panel.dispatch(path, {}, bound=True, writing=True)[0], 404)
+        self.assertEqual(panel.dispatch(path+"?project="+self.past, bound=True)[0], 404)
+        self.assertEqual(panel.dispatch("idle/"+self.child, bound=True)[0], 404)
+        status.assert_not_called()
+        idle = dict(state="idle", turn=uid())
+        status.return_value = idle
+        self.assertEqual(panel.dispatch(path, bound=True), (200, idle))
+        self.assertEqual(panel.dispatch(path.replace(attempt, uid()), bound=True), (200, {"state":"hold"}))
+        def withdraw(root):
+            inbox.cancel(*key)
+            return idle
+        status.side_effect = withdraw
+        self.assertEqual(panel.dispatch(path, bound=True), (200, {"state":"hold"}))
+
+    def test_cancel_unsent_idle_probe_only_from_bound_panel(self):
+        panel, prior, test = overview.Panel(self.root), uid(), uid()
+        wake.start_probe(self.root, test, idle_turn=prior)
+        self.assertEqual(panel.dispatch("data")[1]["probe"]["state"], "pending")
+        body = dict(id=test, state="cancelled")
+        self.assertEqual(panel.dispatch("probe", body, writing=True)[0], 403)
+        for invalid in (dict(body, state="confirmed"), dict(body, idleTurn=prior),
+                        dict(body, extra=True)):
+            self.assertEqual(panel.dispatch("probe", invalid, bound=True, writing=True)[0], 400)
+        self.assertEqual(panel.dispatch("probe", dict(body, id=uid()), bound=True, writing=True)[0], 409)
+        code, saved = panel.dispatch("probe", body, bound=True, writing=True)
+        self.assertEqual((code, saved["state"]), (200, "cancelled"))
+        self.assertEqual(panel.dispatch("data")[1]["probe"], saved)
+        self.assertEqual(panel.dispatch("probe", dict(id=uid()), bound=True, writing=True)[0], 201)
+        self.assertEqual(panel.dispatch("probe", body, bound=True, writing=True)[0], 409)
+
     def test_pause_and_new_turn_block_notification_before_sending(self):
         self.submit()
         panel = overview.Panel(self.root)

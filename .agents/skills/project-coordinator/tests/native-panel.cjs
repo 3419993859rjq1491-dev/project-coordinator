@@ -407,7 +407,7 @@ async function run(){
     });
     // Edge needs a site for the parent of a sandboxed srcdoc frame.
     await page.goto('https://host.invalid/');
-    let busyReads=0,releaseProbe;
+    let busyReads=0,releaseProbe,changeTurnAfterReservation=false,nextTurn;
     const pendingWrite=new Promise(resolve=>{releaseProbe=resolve});
     let delayNotice=false,releaseNotice,registered,finished;
     const deferredNotice=new Promise(resolve=>{releaseNotice=resolve});
@@ -421,7 +421,16 @@ async function run(){
         busyReads--;
         return {_meta:{panel:{status:200,body:{state:'busy'}}}};
       }
+      if(params.arguments.path.startsWith('idle/')&&nextTurn){
+        const turn=nextTurn;
+        nextTurn=null;
+        return {_meta:{panel:{status:200,body:{state:'idle',turn}}}};
+      }
       const result=await server.call('tools/call',params);
+      if(changeTurnAfterReservation&&params.arguments.body?.state==='sending'){
+        nextTurn=randomUUID();
+        changeTurnAfterReservation=false;
+      }
       if(params.arguments.path==='probe')await pendingWrite;
       if(delayNotice&&params.arguments.path==='wake/'+second){
         if(params.arguments.body.state==='sending'){
@@ -588,6 +597,12 @@ async function run(){
       await wait('取消等待');
       await click('取消等待');
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+      // A different turn completed during the write. Do not wake it or duplicate the request.
+      changeTurnAfterReservation=true;
+      await click('空闲后通知');
+      await wait('重试通知');
+      assert.equal(requests().length,1);
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
       await click('空闲后通知');
       await wait('已通知主对话');
       await checkNotice(1);
@@ -637,13 +652,18 @@ async function run(){
     const updates=path=>calls.filter(c=>c.name==='coordinator_update'&&c.arguments.path===path)
       .map(c=>c.arguments.body);
     const wakes=updates('wake/'+second);
-    if(!unbound)assert.ok(wakes[0].idleTurn);
+    if(!unbound){
+      assert.ok(wakes[0].idleTurn);
+      for(const w of wakes.filter(w=>w.idleTurn)){
+        assert.ok(calls.some(c=>c.arguments.path==='idle/'+second+'/'+w.requestId+'/'+w.attempt));
+      }
+    }
     assert.deepEqual(wakes.map(w=>w.state),unbound?[]:[
-      'sending','sent','sending','sent','sending','failed','sending','sent']);
+      'sending','failed','sending','sent','sending','sent','sending','failed','sending','sent']);
     for(let i=0;i<wakes.length;i+=2){
       const {requestId,attempt}=wakes[i];
       assert.ok(attempt);
-      assert.equal(requestId,requests()[Math.min(i/2,2)].arguments.body.requestId);
+      assert.equal(requestId,requests()[[0,0,1,2,2][i/2]].arguments.body.requestId);
       assert.equal(wakes[i+1].requestId,requestId);
       assert.equal(wakes[i+1].attempt,attempt);
     }
@@ -672,17 +692,26 @@ async function run(){
       assert.equal(await ui.getByRole('button',{name:'取消等待'}).count(),0);
       assert.ok(await probe.isDisabled());
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+      // The reservation succeeded, but the main chat became busy before the reply arrived.
+      busyReads=1;
       releaseProbe();
+      await wait('空闲条件已变化，测试未发送，可重新测试。');
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+      assert.ok(await probe.isEnabled());
+      const [reserved,cancelled]=updates('probe');
+      assert.deepEqual(cancelled,{id:reserved.id,state:'cancelled'});
+      await click('空闲后测试');
       await ui.getByText('等待总管确认',{exact:true}).waitFor({timeout:12000});
       assert.ok(await probe.isDisabled());
       const tests=updates('probe');
-      assert.equal(tests.length,1);
-      assert.ok(tests[0].id);
-      assert.equal(tests[0].idleTurn,wakes[0].idleTurn);
+      assert.equal(tests.length,3);
+      assert.ok(tests[2].id&&tests[2].id!==reserved.id);
+      assert.equal(tests[2].idleTurn,wakes[0].idleTurn);
       const prompts=await page.evaluate(()=>window.sentPrompts);
       assert.equal(prompts.length,1);
       const message=prompts[0].content[0].text;
-      for(const part of ['唤醒测试',root,tests[0].id])assert.ok(message.includes(part));
+      for(const part of ['唤醒测试',root,tests[2].id])assert.ok(message.includes(part));
+      assert.ok(!message.includes(reserved.id));
       assert.doesNotMatch(message,/仅供恢复检查的要求|模拟宿主拒绝后的要求/);
       await notify.click();
       await wait('已通知核查');
@@ -696,7 +725,7 @@ async function run(){
     const changes=Array.from({length:unbound?1:2},()=>['request/'+second,'cancel/'+second]).flat();
     if(!unbound)changes.push('request/'+second);
     const expected=['chat/'+first,...changes,'chat/'+first,'record'];
-    if(!unbound)expected.push('cancel/'+second,'probe');
+    if(!unbound)expected.push('cancel/'+second,'probe','probe','probe');
     assert.deepEqual(calls.filter(c=>c.name==='coordinator_update').map(c=>c.arguments.path)
       .filter(path=>path!=='wake/'+second),expected);
     if(!unbound){
