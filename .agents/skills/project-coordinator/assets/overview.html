@@ -855,33 +855,73 @@ function wakeTest(view){
   }
   view.append(box);
 }
-const checks=new Map();
+function recoveryHint(receipt){
+  if(receipt.state==='confirmed'){
+    if(receipt.idleTurn&&receipt.newTurn===true)return '总管已确认，已核对空闲后新轮次';
+    if(receipt.turnIssue==='read_error')return '总管已确认，读取轮次失败';
+    if(receipt.idleTurn)return '总管已确认，未核实空闲后新轮次';
+    return '总管已确认';
+  }
+  return ({
+    sending:'已登记，等待核查通知的发送结果。',
+    accepted:'桌面端已接收核查通知，等待总管确认。',
+    cancelled:'核查通知未发送，可重新核查。',
+    expired:'核查确认已超时，请先查看主对话再决定是否重试。'
+  })[receipt.state]||'核查通知的发送结果未知，请先查看主对话，勿重复发送。';
+}
+function recoveryStatus(receipt){
+  const status=elem('p','sub',recoveryHint(receipt)+' · '+when(receipt.confirmed||receipt.created));
+  status.setAttribute('role','status');
+  return status;
+}
+function canRecheck(receipt){
+  return !receipt||receipt.state==='cancelled'||receipt.state==='expired';
+}
 async function checkRecovery(turn,job){
   const {root,child,key,page}=job;
+  const path='receipt/'+child,id=job.notice=crypto.randomUUID();
+  const here=()=>idleWait===job&&!document.hidden&&page===idlePage&&data.root===root&&
+    canNotifyHere()&&Date.now()<job.expires&&data.recoveryChecks?.[child]===key;
   job.checking=true;
   render();
-  let ready=false;
+  let saved,outcome='cancelled';
   try{
-    const result=await readIdle('recheck/'+child+'/'+key+(turn?'/'+turn:''));
-    ready=turn?result.state==='idle'&&result.turn===turn:result.state==='ready';
-  }catch{} // A failed read never authorizes a notification.
-  if(idleWait!==job)return;
-  if(!ready||document.hidden||page!==idlePage||data.root!==root||!canNotifyHere()||
-     Date.now()>=job.expires||data.recoveryChecks?.[child]!==key){
-    stopIdleWait('未能确认最新状态，核查通知未发送。请刷新后再试。');
-    render();return;
+    saved=await saveSignal(path,{id,digest:key,state:'sending',idleTurn:turn||undefined});
+    if(!here()||saved.id!==id||saved.threadId!==child||saved.digest!==key||
+       saved.state!=='sending'||(saved.idleTurn||null)!==turn||typeof saved.message!=='string'||
+       !saved.message.includes('（主对话 '+root+'，子任务 '+child+'，核查编号 '+id+'）'))return;
+    const {message,...receipt}=saved;
+    data.recoveryReceipts[child]=receipt;
+    const result=await readIdle('recheck/'+child+'/'+key+(turn?'/'+turn:'')+'?notice='+id);
+    if(!here()||(turn?result.state!=='idle'||result.turn!==turn:result.state!=='ready'))return;
+    stopIdleWait();
+    render();
+    // From this point on the host may have received the message. Never replay it.
+    outcome='unknown';
+    await notifyCoordinator(message,root);
+    outcome='accepted';
+  }catch{}finally{
+    if(saved?.id===id&&saved.state==='sending'){
+      // Even a cancellation can race a delayed registration response.
+      try{await saveSignal(path,{id,state:outcome})}catch{} // Reconcile by reading the durable receipt.
+    }
+    if(idleWait===job)stopIdleWait('未能确认最新状态，核查通知未发送。请刷新后再试。');
+    if(root===data.root&&!selected&&tab==='tasks'&&(!busy||syncing?.target===root)){
+      render();
+      if(!document.hidden)void refresh(root,true);
+    }
   }
-  stopIdleWait();
-  checks.set(key,'正在通知…');
-  render();
-  try{
-    await notifyCoordinator('请核查当前项目的中断记录（主对话 '+root+'，子任务 '+child+
-      '）。请先确认最新状态和已有成果，仅在原委托内续办仍未完成的部分。保留原领取权，不恢复已暂停的工作。',root);
-    checks.set(key,'已通知核查');
-  }catch{checks.set(key,'重试核查通知')}
-  if(root===data.root&&!selected&&tab==='tasks'&&(!busy||syncing?.target===root))render();
 }
 function recoveryList(view,onlyChild){
+  const receipts=canNotifyHere()&&data.recoveryReceipts;
+  const last=receipts&&data.lastRecoveryReceipt;
+  if(last&&!onlyChild&&receipts[last.threadId]?.id!==last.id){
+    const task=data.threads.find(t=>t.id===last.threadId);
+    const recent=elem('section','sub');
+    recent.setAttribute('aria-label','最近核查');
+    recent.append(elem('strong','','最近核查 · '+(task?.title||'未关联的子任务')),recoveryStatus(last));
+    view.append(recent);
+  }
   const stale=idleError?.child&&data.recoveryChecks?.[idleError.child]!==idleError.key;
   const problem=data.recoveryProblem||(stale&&idleError.problem);
   if(!data.recovery?.length&&!problem)return;
@@ -901,22 +941,24 @@ function recoveryList(view,onlyChild){
     head.append(task?button('person',task.title,()=>select(id)):elem('strong','','未关联的子任务'));
     const key=data.recoveryChecks?.[id];
     card.append(head);
-    if(task&&/^[a-f0-9]{64}$/.test(key)&&canNotifyHere()&&items.every(i=>i.action!=='hold')){
-      const sent=checks.get(key),retry=sent==='重试核查通知',armed=idleWait?.key===key;
-      const check=button('action',sent||'通知总管核查',()=>{
+    if(task&&/^[a-f0-9]{64}$/.test(key)&&receipts&&items.every(i=>i.action!=='hold')){
+      const receipt=receipts[id],armed=idleWait?.key===key;
+      const locked=!canRecheck(receipt)&&!armed;
+      const label=receipt?.state==='sending'?'正在通知…':receipt?.state==='unknown'?'等待确认':'已通知核查';
+      const check=button('action',locked?label:'通知总管核查',()=>{
         if(idleWait||!canNotifyHere()||document.hidden||(busy&&syncing?.target!==data.root))return;
         void checkRecovery(null,beginWait(key,id));
       });
-      check.disabled=!!idleWait||!!sent&&!retry;
+      check.disabled=!!idleWait||locked;
       head.append(check);
-      if(data.idleWake&&(!sent||retry))head.append(idleButton(key,'空闲后核查',checkRecovery,id));
+      if(data.idleWake&&!locked)head.append(idleButton(key,'空闲后核查',checkRecovery,id));
       const hint=armed?(idleWait.checking?'正在核对最新状态…':'等待主对话完成 · 仅此页，最长 10 分钟'):
-        idleError?.key===key?idleError.problem:retry?'通知结果未确认，请先查看主对话。':'';
+        idleError?.key===key&&!locked?idleError.problem:'';
       if(hint){
         const status=elem('p','sub',hint);
         status.setAttribute('role','status');
         card.append(status);
-      }
+      }else if(receipt)card.append(recoveryStatus(receipt));
     }
     for(const item of items){
       const job=item.source==='team'?data.team.find(j=>j.key===item.key):null;
@@ -1567,8 +1609,12 @@ async function refresh(target=data?.root,force=false){
     }
     if(registered&&registered===idleWait&&next.root===registered.root&&
        (next.probe?.id!==registered.id||next.probe.state!=='waiting'))stopIdleWait('',null);
-    if(idleWait?.child&&next.recoveryChecks?.[idleWait.child]!==idleWait.key)
-      stopIdleWait('待恢复记录已变化，核查通知未发送。');
+    if(idleWait?.child){
+      const receipt=next.recoveryReceipts?.[idleWait.child];
+      if(!next.recoveryReceipts||next.recoveryChecks?.[idleWait.child]!==idleWait.key||
+         (!canRecheck(receipt)&&receipt.id!==idleWait.notice))
+        stopIdleWait('待恢复记录已变化，核查通知未发送。');
+    }
     data=next;
     if(!data.historical)activeData=data;
     if(first){

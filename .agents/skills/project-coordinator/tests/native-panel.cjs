@@ -358,7 +358,7 @@ async function checkReturn(page,ui){
   console.log('Delayed reads and 520 messages, return to overview (ms)',timings);
 }
 
-async function checkRecovery(page,ui,turn){
+async function checkRecovery(page,ui,turn,readReceipts){
   const list=ui.locator('#recoveryList');
   const control=name=>list.getByRole('button',{name,exact:true});
   const later=control('空闲后核查'),now=control('通知总管核查'),cancel=control('取消等待');
@@ -426,19 +426,62 @@ async function checkRecovery(page,ui,turn){
     return {prompts:window.sentPrompts,reads:window.rechecks};
   });
   assert.equal(reads.length,6);
+  const receipts=readReceipts();
   for(const [i,{path,body}] of reads.entries()){
     const immediate=i===1||i===3;
-    const [route,child,hash,...turns]=path.split('/');
+    const [location,notice]=path.split('?notice=');
+    const [route,child,hash,...turns]=location.split('/');
     assert.equal(route,'recheck');
     assert.equal(child,first);
     assert.match(hash,/^[0-9a-f]{64}$/);
     assert.deepEqual(turns,immediate?[]:[turn]);
+    const [start,end]=receipts.slice(i*2,i*2+2);
+    assert.deepEqual(start,{id:notice,digest:hash,state:'sending',...(!immediate&&{idleTurn:turn})});
+    assert.deepEqual(end,{id:notice,state:i===5?'accepted':'cancelled'});
     assert.deepEqual(body,immediate?{state:'ready'}:{state:'idle',turn});
   }
+  assert.equal(receipts.length,12);
+  assert.equal(new Set(receipts.map(r=>r.id)).size,6);
   assert.equal(prompts.length,1);
   const message=prompts[0].content[0].text;
   assert.ok(message.includes(root)&&message.includes(first));
+  assert.ok(message.includes('核查编号 '+receipts.at(-1).id));
   assert.doesNotMatch(message,/仅供恢复检查的要求|补测空订单|汇总金额/);
+}
+
+// A fresh disposable backend lets us exercise immediate delivery without
+// clearing or retrying an already accepted idle notice in the original one.
+async function checkImmediateRecovery(page,ui,html,toolResult){
+  const isolated=startServer(),writes=[];
+  try{
+    await isolated.call('initialize',{protocolVersion:'2025-11-25',clientInfo:{name:'qa',version:'1'},capabilities:{}});
+    isolated.send({method:'notifications/initialized'});
+    await page.exposeFunction('immediateTool',params=>{
+      if(params.name==='coordinator_update')writes.push(params.arguments);
+      return isolated.call('tools/call',params);
+    });
+    await page.reload();
+    await page.evaluate(()=>{window.forwardTool=window.immediateTool;window.denyNextNotice=true});
+    await page.evaluate(mount,{html,toolResult});
+    const list=ui.locator('#recoveryList');
+    await list.getByRole('button',{name:'通知总管核查'}).click();
+    await list.getByText(/核查通知的发送结果未知/).waitFor();
+    await ui.locator('#refresh').click();
+    await ui.locator('#project:enabled').waitFor();
+    assert.equal(await list.getByRole('button',{name:'空闲后核查'}).count(),0);
+    assert.ok(await list.getByRole('button',{name:'等待确认'}).isDisabled());
+    assert.equal(writes.length,2);
+    const [start,end]=writes;
+    assert.equal(start.path,'receipt/'+first);
+    assert.equal(start.body.state,'sending');
+    assert.ok(!start.body.idleTurn);
+    assert.deepEqual(end.body,{id:start.body.id,state:'unknown'});
+    const prompts=await page.evaluate(()=>window.sentPrompts);
+    assert.equal(prompts.length,1);
+    const message=prompts[0].content[0].text;
+    for(const id of [root,first,start.body.id])assert.ok(message.includes(id));
+    assert.doesNotMatch(message,/仅供恢复检查的要求|补测空订单|汇总金额/);
+  }finally{await isolated.close()}
 }
 
 async function checkSplit(page,ui){
@@ -526,7 +569,7 @@ async function run(){
     });
     // Edge needs a site for the parent of a sandboxed srcdoc frame.
     await page.goto('https://host.invalid/');
-    let busyReads=0,failIdle=false,releaseProbe,changeTurnAfterReservation=false,nextTurn,probeView;
+    let busyReads=0,failIdle=false,releaseProbe,changeTurnAfterReservation=false,nextTurn,probeView,receiptView;
     const pendingWrite=new Promise(resolve=>{releaseProbe=resolve});
     let holdHistory=false,waitEnded,deliveryReady,releaseDelivery;
     const stoppedWait=new Promise(resolve=>{waitEnded=resolve});
@@ -555,6 +598,8 @@ async function run(){
       }
       const result=await server.call('tools/call',params);
       if(probeView&&params.arguments.path==='data?project='+root)result._meta.panel.body.probe=probeView;
+      if(receiptView&&params.arguments.path==='data?project='+root)
+        Object.assign(result._meta.panel.body,receiptView);
       if(holdHistory&&params.arguments.path==='data?project='+past){
         if(holdHistory==='delivery')releaseDelivery();
         else await stoppedWait;
@@ -824,7 +869,8 @@ async function run(){
       await wait('首项');
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
 
-      await checkRecovery(page,ui,wakes[0].idleTurn);
+      // Keep the sequence live until the asynchronous host delivery is recorded.
+      await checkRecovery(page,ui,wakes[0].idleTurn,()=>updates('receipt/'+first));
       // The wait is visible to a second reader before any test message exists.
       const readProbe=async()=> (await server.call('tools/call',
         {name:'coordinator_read',arguments:{root,path:'data'}}))._meta.panel.body.probe;
@@ -837,6 +883,11 @@ async function run(){
       await page.reload();
       await page.evaluate(mount,{html:contents[0].text,toolResult});
       await wait('结束上次等待');
+      // The persistent receipt survives a full remount. No new click or send.
+      await recovery.getByText(/桌面端已接收核查通知/).waitFor();
+      assert.ok(await recovery.getByRole('button',{name:'已通知核查'}).isDisabled());
+      assert.equal(await notify.count(),0);
+      assert.equal(await recovery.getByRole('button',{name:'空闲后核查'}).count(),0);
       assert.ok(await probe.isDisabled());
       assert.equal(await ui.getByRole('button',{name:'空闲后测试'}).count(),0);
       assert.equal(idleReads(),before);
@@ -951,21 +1002,46 @@ async function run(){
         assert.ok(await probe.isEnabled());
       }
       assert.equal(await page.evaluate(()=>window.sentPrompts.length),1);
-      await notify.click();
-      await wait('已通知核查');
-      assert.ok(await recovery.getByRole('button',{name:'已通知核查'}).isDisabled());
-      const sent=await page.evaluate(()=>window.sentPrompts);
-      assert.equal(sent.length,2);
-      const check=sent[1].content[0].text;
-      assert.ok(check.includes(root)&&check.includes(first));
-      assert.ok(!check.includes('仅供恢复检查的要求'));
+      const data=(await server.call('tools/call',{name:'coordinator_read',arguments:{root,path:'data'}}))._meta.panel.body;
+      const record=data.recoveryReceipts[first];
+      assert.equal(record.id,updates('receipt/'+first).at(-1).id);
+      assert.equal(record.state,'accepted');
+      assert.deepEqual(data.lastRecoveryReceipt,record);
+      assert.ok(!('message' in record));
+      const recent=ui.getByRole('region',{name:'最近核查'});
+      for(const [fields,hint] of [
+        [{turnIssue:'read_error'},'总管已确认，读取轮次失败'],
+        [{turnIssue:'no_match'},'总管已确认，未核实空闲后新轮次'],
+        [{newTurn:true},'总管已确认，已核对空闲后新轮次']
+      ]){
+        const confirmed={...record,state:'confirmed',confirmed:record.created+1,newTurn:false,...fields};
+        receiptView={recoveryReceipts:{[first]:confirmed},lastRecoveryReceipt:confirmed};
+        await click('刷新概览');
+        await recovery.getByText(hint,{exact:false}).waitFor();
+        assert.equal(await recent.count(),0);
+        assert.equal(await notify.count(),0);
+      }
+      Object.assign(receiptView,{recovery:[],recoveryChecks:{},recoveryReceipts:{}});
+      await click('刷新概览');
+      await recent.getByText(/已核对空闲后新轮次/).waitFor();
+      assert.match(await recent.innerText(),/首项/);
+      assert.equal(await recovery.count(),0);
+      receiptView={recoveryReceipts:{[first]:{...record,state:'expired'}}};
+      await click('刷新概览');
+      await recovery.getByText(/核查确认已超时/).waitFor();
+      assert.ok(await notify.isEnabled());
+      receiptView=null;
+      await click('刷新概览');
+      await recovery.getByText(/桌面端已接收核查通知/).waitFor();
+      assert.equal(updates('receipt/'+first).length,12);
+      assert.equal(await page.evaluate(()=>window.sentPrompts.length),1);
     }
     const changes=Array.from({length:unbound?1:2},()=>['request/'+second,'cancel/'+second]).flat();
     if(!unbound)changes.push('request/'+second);
     const expected=['chat/'+first,...changes,'chat/'+first,'record'];
     if(!unbound)expected.push('cancel/'+second,...Array(13).fill('probe'));
     assert.deepEqual(calls.filter(c=>c.name==='coordinator_update').map(c=>c.arguments.path)
-      .filter(path=>path!=='wake/'+second),expected);
+      .filter(path=>path!=='wake/'+second&&path!=='receipt/'+first),expected);
     if(!unbound){
       await switchTask(second);
       await ui.locator('#requestMode').click();
@@ -988,7 +1064,7 @@ async function run(){
       await card.getByText('已撤回',{exact:true}).waitFor();
       releaseNotice();
       assert.equal(await deadline(finishedNotice),'failed');
-      assert.equal(await page.evaluate(()=>window.sentPrompts.length),2);
+      assert.equal(await page.evaluate(()=>window.sentPrompts.length),1);
     }
     // Verify persistence via a new independent round trip, outside UI state.
     const snapshot=await server.call('tools/call',{name:'coordinator_read',arguments:{path:'data',root}});
@@ -1003,8 +1079,9 @@ async function run(){
       else if(tid===paused)assert.deepEqual(items.map(item=>item.state),['blocked']);
       else assert.deepEqual(items.map(item=>item.state),tid===second?requests().map(()=>'cancelled'):[]);
     }
+    if(!unbound)await checkImmediateRecovery(page,ui,contents[0].text,toolResult);
     assert.deepEqual(errors,[]);
-    console.log('Native panel passed ('+(unbound?'chooser':'bound')+'): MCP sandbox, Git/task switching, team board, follow-ups, requests, '+(unbound?'notification isolation':'notification retry')+', context save.');
+    console.log('Native panel passed ('+(unbound?'chooser':'bound')+'): MCP sandbox, Git/task switching, team board, follow-ups, requests, '+(unbound?'notification isolation':'notification retry, recovery receipts')+', context save.');
   }catch(err){
     console.error({errors,calls:calls.map(c=>[c.name,c.arguments.path])});
     throw err;
