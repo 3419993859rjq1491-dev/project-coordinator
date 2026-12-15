@@ -1,6 +1,7 @@
 """Local project panel with isolated, temporary Codex Q&A."""
 
 import argparse
+from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -29,12 +30,25 @@ from threads import PROJECT, idle_status, read_conversation, read_threads
 PAGE = Path(__file__).resolve().parents[1] / "assets" / "overview.html"
 
 
+def _change_token(root, version, note):
+    data = json.dumps([root, version, note], sort_keys=True).encode()
+    return sha256(data).hexdigest()
+
+
+def change_token(root):
+    """Check local dispatch signals without scanning Codex sessions or other projects."""
+    return _change_token(root, records.read(root)[1], progress.latest(root))
+
+
 def snapshot(root, selected=None, *, include_catalog=False):
     selected = selected or root
     historical = selected != root
     context, version = records.read(selected)
     if historical and not version:
         raise LookupError
+    # Bind the token to the inputs of this snapshot. A dispatch during the native
+    # scan must remain visible to the next lightweight check.
+    status_note = None if historical else progress.latest(root)
     notes = context.get("threads", {})
     pending = {}
     requests = [] if historical else inbox.list_items(root, include_claimant=True)
@@ -90,7 +104,8 @@ def snapshot(root, selected=None, *, include_catalog=False):
             "name": context.get("name", ""),
             "previous": context.get("previous", ""), "suggestions": context.get("suggestions", []),
             "threads": threads, "team": board, "synced": int(time.time()),
-            "progress": None if historical else progress.latest(root),
+            "progress": status_note,
+            "changeToken": None if historical else _change_token(root, version, status_note),
             "recovery": followups, "probe": None if historical else wake.probe(root),
             "idleWake": not historical,
             "focus": context.get("focus", ""), "notes": context.get("notes", []),
@@ -132,6 +147,8 @@ class Panel:
                 return 403, {"error": "仅支持已绑定主对话的原生侧栏。"}
             if path == "idle" and not writing:
                 return 200, idle_status(self.root)
+            if path == "changes" and not writing:
+                return 200, {"root": self.root, "changeToken": change_token(self.root)}
             if kind in ("request", "cancel", "thread", "chat", "wake"):
                 if str(UUID(tid)) != tid or tid == self.root:
                     raise ValueError
@@ -229,7 +246,8 @@ class Panel:
             return 200, self.current["result"]
         if kind != "data":
             return 405, {"error": "该操作需要提交数据。"}
-        if self.cache.get("root") != project or time.time()-self.cache.get("synced", 0) >= 3:
+        if (self.cache.get("root") != project or time.time()-self.cache.get("synced", 0) >= 3
+                or (project == self.root and self.cache.get("changeToken") != change_token(self.root))):
             self.cache = snapshot(self.root, project, include_catalog=True)
             if project == self.root:
                 self.active_ids = {t["id"] for t in self.cache["threads"]}
@@ -356,6 +374,9 @@ def main(argv=None):
     parser.add_argument("--projects", action="store_true", help="列出本工作区的其他主对话记录")
     parser.add_argument("--project", type=UUID, help="与 --list 配合只读查看指定历史记录")
     parser.add_argument("--thread", type=UUID, help="在右侧直接打开指定子对话")
+    parser.add_argument("--register", type=UUID, help="登记当前主对话的新子任务，不启动面板")
+    parser.add_argument("--title", help="新任务的简短中文名称")
+    parser.add_argument("--brief", help="新任务的简述")
     parser.add_argument("--handover", type=UUID, help="预览从指定历史主对话接续的资料")
     parser.add_argument("--include", action="append", choices=(*records.CONTEXT_FIELDS, "none"),
                         help="仅带入选定的历史资料组，可重复。默认全部，none 仅保留来源和选定结论")
@@ -367,6 +388,22 @@ def main(argv=None):
         root = str(UUID(os.environ["CODEX_THREAD_ID"]))
     except (ValueError, KeyError):
         parser.error("请在项目总管主对话中运行。")
+    if args.register:
+        if (args.projects or args.list or args.project or args.serve or args.thread or args.handover
+                or args.include or args.conclusion or args.confirm is not None or not args.title):
+            parser.error("--register 需配合 --title 使用，只可附加 --brief。")
+        try:
+            result = records.register(root, str(args.register), args.title, args.brief or "", read_threads)
+        except records.Conflict as exc:
+            parser.error(str(exc))
+        except LookupError:
+            parser.error("当前主对话的原生子任务清单中没有该编号，请核对后重试。")
+        except (OSError, RecursionError, ValueError, sqlite3.Error, RuntimeError):
+            parser.error("登记失败，请检查原生任务、资料格式、名称（1 至 64 字）和简述（至多 300 字）。")
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    if args.title is not None or args.brief is not None:
+        parser.error("--title 和 --brief 仅用于 --register。")
     if args.handover:
         if args.projects or args.list or args.project or args.serve or args.thread:
             parser.error("--handover 不能与查看或启动面板的选项混用。")

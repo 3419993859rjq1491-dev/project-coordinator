@@ -44,6 +44,57 @@ class PanelRecovery(unittest.TestCase):
         code, _ = overview.Panel(self.root).dispatch("request/" + self.child, body, writing=True)
         self.assertEqual(code, 202)
 
+    def test_change_check_is_local_read_only_and_scoped(self):
+        panel = overview.Panel(self.root)
+        current = panel.dispatch("data")[1]
+        self.assertTrue(current["changeToken"])
+        self.assertIsNone(overview.snapshot(self.root, self.past)["changeToken"])
+        progress.publish(self.past, "其他主对话", "working")
+        before = {p: p.read_bytes() for p in records.DIRECTORY.rglob("*") if p.is_file()}
+        with patch.object(overview, "read_threads", side_effect=AssertionError), \
+                patch.object(records, "catalog", side_effect=AssertionError):
+            expected = dict(root=self.root, changeToken=current["changeToken"])
+            self.assertEqual(panel.dispatch("changes"), (200, expected))
+            args = dict(root=self.root, path="changes")
+            result = self.app.call("coordinator_read", args, self.root)["_meta"]["panel"]
+            self.assertEqual(result, dict(status=200, body=expected))
+            other = self.app.call("coordinator_read", args, self.past)["_meta"]["panel"]
+            self.assertEqual(other["status"], 403)
+            for path in ("changes?", "changes?project=" + self.past, "changes/" + self.child):
+                self.assertEqual(panel.dispatch(path)[0], 404)
+            self.assertEqual(panel.dispatch("changes", {}, writing=True)[0], 404)
+        self.assertEqual(before, {p: p.read_bytes() for p in records.DIRECTORY.rglob("*") if p.is_file()})
+
+    @patch("time.time", return_value=1000)
+    def test_registration_and_progress_bypass_fresh_cache(self, clock):
+        panel = overview.Panel(self.root)
+        initial = panel.dispatch("data")[1]
+        records.register(self.root, self.child, "右栏同步", "本轮任务", overview.read_threads)
+        changed = panel.dispatch("changes")[1]["changeToken"]
+        self.assertNotEqual(changed, initial["changeToken"])
+        data = panel.dispatch("data")[1]
+        self.assertEqual(data["threads"][0]["title"], "右栏同步")
+        self.assertEqual(changed, data["changeToken"])
+        for message in ("派工", "交付"):
+            progress.publish(self.root, message, "working")
+            self.assertNotEqual(panel.dispatch("changes")[1]["changeToken"], data["changeToken"])
+            data = panel.dispatch("data")[1]
+            self.assertEqual(data["progress"]["message"], message)
+            self.assertIs(data, panel.dispatch("data")[1])
+
+    def test_dispatch_during_native_scan_is_not_absorbed_by_old_snapshot(self):
+        panel = overview.Panel(self.root)
+        def slow_scan(root):
+            progress.publish(root, "刚刚派出", "working")
+            return []
+        with patch.object(overview, "read_threads", side_effect=slow_scan):
+            old = panel.dispatch("data")[1]
+        self.assertIsNone(old["progress"])
+        self.assertNotEqual(old["changeToken"], panel.dispatch("changes")[1]["changeToken"])
+        new = panel.dispatch("data")[1]
+        self.assertEqual(new["threads"][0]["id"], self.child)
+        self.assertEqual(new["progress"]["message"], "刚刚派出")
+
     def test_first_load_without_query_and_invalid_query(self):
         panel = overview.Panel(self.root)
         for path in ("data", "data?", "data?project=" + self.root):

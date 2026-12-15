@@ -42,6 +42,38 @@ class ProjectRecords(unittest.TestCase):
         return records.change(self.root, dict(root=self.root, version=records.read(self.root)[1],
                                               action=action, **args), self.reader)
 
+    def test_register_only_verified_native_child_and_preserve_user_fields(self):
+        self.save("context", fields=self.fields)
+        self.save("resolve", id=self.child, turn=self.task["lastTurnId"], updated=22)
+        before, version = records.read(self.root)
+        with patch.dict(os.environ, CODEX_THREAD_ID=self.root), redirect_stdout(StringIO()) as stream:
+            overview.main(["--register", self.child, "--title", " 面板 ", "--brief", "同步显示"])
+        result = json.loads(stream.getvalue())
+        self.assertTrue(result["changed"])
+        self.assertNotEqual(result["version"], version)
+        before["threads"][self.child].update(title="面板", brief="同步显示")
+        self.assertEqual(records.read(self.root), (before, result["version"]))
+        self.reader.assert_called_with(self.root)
+        retry = records.register(self.root, self.child, "覆盖", "新内容", self.reader)
+        self.assertFalse(retry["changed"])
+        self.assertEqual(records.read(self.root), (before, result["version"]))
+
+    def test_registration_rejects_missing_and_mixed_targets_without_writing(self):
+        with patch.dict(os.environ, CODEX_THREAD_ID=self.root), redirect_stderr(StringIO()):
+            args = ["--register", self.child, "--title", "面板"]
+            for invalid in (args + ["--list"], args + ["--handover", self.prev],
+                            args + ["--project", self.prev], args + ["--brief", "字"*301],
+                            ["--register", self.prev, "--title", "历史任务"],
+                            ["--register", self.root, "--title", "本身"],
+                            ["--register", self.child], ["--title", "未指定"],
+                            ["--register", self.child, "--title", " "]):
+                with self.assertRaises(SystemExit) as error:
+                    overview.main(invalid)
+                self.assertEqual(error.exception.code, 2)
+        self.assertEqual(records.read(self.root), ({}, ""))
+        self.assertEqual(overview.Panel(self.root).dispatch("record", dict(
+            action="register", id=self.child, title="面板", root=self.root, version=""), writing=True)[0], 400)
+
     def test_read_old_and_restore_context_only(self):
         original = self.previous.read_bytes()
         self.assertEqual(records.catalog(self.root)[0]["id"], self.prev)

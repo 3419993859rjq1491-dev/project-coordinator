@@ -167,6 +167,24 @@ def handover(root, source, conclusions=(), confirm=None, *, include=None):
     return dict(root=root, source=source, applied=True, version=result)
 
 
+def register(root, child, title, brief, get_threads):
+    """Add missing display fields for a verified native task, preserving existing edits."""
+    title, brief = _text(title, 64), _text(brief, 300)
+    if not title or child == root or str(UUID(child)) != child:
+        raise ValueError
+    if not any(t["id"] == child for t in get_threads(root)):
+        raise LookupError
+    data, version = read(root)
+    note = data.setdefault("threads", {}).setdefault(child, {})
+    if not isinstance(note, dict):
+        raise ValueError
+    fields = {k: v for k, v in (("title", title), ("brief", brief)) if v and k not in note}
+    if fields:
+        note.update(fields)
+        version = _save(root, data, version)
+    return {"root": root, "id": child, "version": version, "changed": bool(fields)}
+
+
 def change(root, body, get_threads):
     """Recheck participating records immediately before replacing the target."""
     data, version = read(root)
@@ -197,6 +215,10 @@ def change(root, body, get_threads):
                     state="accepted" if body["action"] == "resolve" else "review")
     else:
         raise ValueError
+    return _save(root, data, version, previous, source_version)
+
+
+def _save(root, data, version, previous="", source_version=None):
     DIRECTORY.mkdir(exist_ok=True)
     raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fp = tempfile.NamedTemporaryFile(dir=DIRECTORY, suffix=".tmp", delete=False)
