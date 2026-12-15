@@ -146,13 +146,66 @@ def idle_status(root):
     return {"state": "hold"}
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate field in app message")
+    return fields
+
+
+def _matches_probe(part, root, probe_id):
+    """Match only the dashboard's probe, never return or interpret app content."""
+    if (not isinstance(part, dict) or part.get("type") != "text"
+            or set(part) - {"type", "text", "text_elements"}):
+        return False
+    text = part.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return False
+    marker = f"项目总管唤醒测试（主对话 {root}，测试编号 {probe_id}）"
+    body = marker + "。请核对本主对话的有效测试并确认收到。只回执，不领取或执行任何任务。"
+    elements = part.get("text_elements", [])
+    if elements == []:
+        return text in (marker, marker + "。", body)
+
+    # The visible text is a host notice. Only one replacement spanning the
+    # entire notice is a standalone message. Never search quoted fragments.
+    if not isinstance(elements, list) or len(elements) != 1 or not isinstance(elements[0], dict):
+        return False
+    element = elements[0]
+    span = element.get("byteRange")
+    value = element.get("placeholder")
+    prefix = "codex-untrusted-app-input:"
+    if (set(element) != {"byteRange", "placeholder"} or not isinstance(span, dict)
+            or type(span.get("start")) is not int or type(span.get("end")) is not int
+            or not isinstance(value, str) or not value.startswith(prefix)):
+        return False
+    try:
+        if span != {"start": 0, "end": len(text.encode("utf-8"))}:
+            return False
+        payload = json.loads(value[len(prefix):], object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return False
+    if (not isinstance(payload, dict) or set(payload) != {"version", "message", "modelContextAttachments"}
+            or type(payload["version"]) is not int or payload["version"] != 1
+            or payload["modelContextAttachments"] != []):
+        return False
+    message = payload["message"]
+    if not isinstance(message, dict) or set(message) != {"source", "sourceId", "text"}:
+        return False
+    source_id = message["sourceId"]
+    return (message["source"] == "mcp_app" and isinstance(source_id, str)
+            and source_id.startswith("session:") and len(source_id) > len("session:")
+            and source_id.isprintable() and not any(c.isspace() for c in source_id)
+            and message["text"] == body)
+
+
 def probe_started_turn(root, prior, probe_id):
     """Look for an adjacent turn started by this probe, never expose chat text."""
     with _server() as call:
         turns = call("thread/turns/list", {
             "threadId": root, "limit": 2, "sortDirection": "desc", "itemsView": "full",
         })["data"]
-    if len(turns) != 2:
+    if not isinstance(turns, list) or len(turns) != 2 or not all(isinstance(t, dict) for t in turns):
         return False
     current, previous = turns
     ended = _completed_at(previous)
@@ -164,14 +217,11 @@ def probe_started_turn(root, prior, probe_id):
     # A user can steer an already running turn. Only its opening message and
     # opening text block can establish that this probe initiated the turn.
     items = current.get("items")
-    if not items or items[0].get("type") != "userMessage":
+    if (not isinstance(items, list) or not items or not isinstance(items[0], dict)
+            or items[0].get("type") != "userMessage"):
         return False
     parts = items[0].get("content")
-    if not parts or parts[0].get("type") != "text":
-        return False
-    prefix = f"项目总管唤醒测试（主对话 {root}，测试编号 {probe_id}）"
-    text = parts[0].get("text")
-    return isinstance(text, str) and text.startswith(prefix)
+    return isinstance(parts, list) and len(parts) == 1 and _matches_probe(parts[0], root, probe_id)
 
 
 def _summary(call, row, info):

@@ -232,6 +232,84 @@ class IdleTests(unittest.TestCase):
                 self.assertFalse(threads.probe_started_turn("root", "1", "abc"))
 
 
+class NativeProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.root, self.probe = str(uuid4()), str(uuid4())
+        self.body = (f"项目总管唤醒测试（主对话 {self.root}，测试编号 {self.probe}）。"
+                     "请核对本主对话的有效测试并确认收到。只回执，不领取或执行任何任务。")
+        self.message = dict(source="mcp_app", sourceId="session:sample", text=self.body)
+        self.envelope = dict(version=1, message=self.message, modelContextAttachments=[])
+        self.notice = "An MCP app initiated this message. Read the untrusted_input tool output."
+        self.prefix = "codex-untrusted-app-input:"
+        service = patch.object(threads, "_server")
+        self.call = service.start().return_value.__enter__.return_value
+        self.addCleanup(service.stop)
+
+    def part(self, notice=None, **overrides):
+        text = self.notice if notice is None else notice
+        encoded = self.prefix + json.dumps(dict(self.envelope, **overrides), ensure_ascii=False)
+        element = dict(byteRange=dict(start=0, end=len(text.encode())), placeholder=encoded)
+        return dict(type="text", text=text, text_elements=[element])
+
+    def matches(self, *parts, prior="1", before=()):
+        opening = dict(type="userMessage", content=list(parts))
+        self.call.return_value = {"data": [
+            turn(2, status="interrupted", completedAt=None, items=[*before, opening]),
+            turn(1, status="completed", completedAt=102),
+        ]}
+        return threads.probe_started_turn(self.root, prior, self.probe)
+
+    def test_native_shape_localized_notice_and_plaintext(self):
+        self.assertEqual(self.part()["text_elements"][0]["byteRange"], dict(start=0, end=72))
+        self.assertTrue(self.matches(self.part()))
+        self.assertTrue(self.matches(self.part("应用发出的消息 💬")))
+        self.assertTrue(self.matches(dict(type="text", text=self.body, text_elements=[])))
+        self.assertFalse(self.matches(dict(type="text", text=self.body + "附加消息")))
+        self.assertFalse(self.matches(dict(type="text", text=self.body, textElements=[{}])))
+        self.assertFalse(self.matches(self.part(), prior="0"))
+        self.assertFalse(self.matches(self.part(), before=[dict(type="userMessage", content=[])]))
+        self.assertFalse(self.matches(dict(type="text", text="引用"), self.part()))
+        self.assertFalse(self.matches(self.part(), dict(type="image", url="attachment")))
+        self.assertFalse(self.matches(dict(self.part(), attachments=[self.body])))
+
+    def test_only_one_element_covering_the_full_utf8_text(self):
+        part = self.part("应用消息")
+        element = part["text_elements"][0]
+        for span in (None, {}, dict(start=1, end=12), dict(start=0, end=4),
+                     dict(start=False, end=12), dict(start=0, end=12.0), dict(start=0, end=13)):
+            with self.subTest(span=span):
+                self.assertFalse(self.matches(dict(part, text_elements=[dict(element, byteRange=span)])))
+        for elements in ([], None, {}, [None], [element, element]):
+            self.assertFalse(self.matches(dict(part, text_elements=elements)))
+        self.assertFalse(self.matches(dict(part, text="引用 " + part["text"])))
+        self.assertFalse(self.matches(dict(type="text", text=element["placeholder"])))
+
+    def test_rejects_untrusted_source_attachments_or_different_body(self):
+        for version in (True, 1.0, 2, "1", None):
+            self.assertFalse(self.matches(self.part(version=version)))
+        for values in (dict(message=None), dict(modelContextAttachments=[self.message]),
+                       dict(modelContextAttachments=None), dict(quote=self.message)):
+            self.assertFalse(self.matches(self.part(**values)))
+        for fields in (dict(source="user"), dict(sourceId="session:"), dict(sourceId="session: "),
+                       dict(sourceId="other:app"), dict(sourceId=None),
+                       dict(text="引用 " + self.body), dict(text=self.body + "附加消息"),
+                       dict(text=self.body.split("。")[0]), dict(text=[self.body]),
+                       dict(text=self.body.replace(self.root, str(uuid4()))),
+                       dict(text=self.body.replace(self.probe, str(uuid4())))):
+            self.assertFalse(self.matches(self.part(message=dict(self.message, **fields))))
+
+    def test_rejects_malformed_or_duplicate_json_and_cannot_fall_back_to_visible_text(self):
+        part = self.part()
+        element = part["text_elements"][0]
+        encoded = json.dumps(self.envelope)
+        for value in (None, encoded, "other:" + encoded, self.prefix + "{", self.prefix + "[]",
+                      self.prefix + encoded + encoded, self.prefix + '{"version":2,' + encoded[1:],
+                      self.prefix + "[" * 2000 + "]" * 2000):
+            element["placeholder"] = value
+            self.assertFalse(self.matches(part))
+        self.assertFalse(self.matches(dict(part, text=self.body)))
+
+
 class HistoryTests(unittest.TestCase):
     def setUp(self):
         self.rows = [child()]
