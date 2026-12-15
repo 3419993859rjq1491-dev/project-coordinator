@@ -302,9 +302,10 @@ class WakeTests(unittest.TestCase):
         return json.loads(out.getvalue())
 
     def test_idle_probe_only_asserts_startup_for_matching_initial_message(self):
-        for condition in (True, False, RuntimeError("offline")):
+        for condition, issue in ((True, None), (False, "no_match"), (RuntimeError("offline"), "read_error")):
             previous, probe = uid(), uid()
-            wake.start_probe(self.root, probe, idle_turn=previous)
+            pending = wake.start_probe(self.root, probe, idle_turn=previous)
+            self.assertNotIn("turnIssue", pending)
             with self.assertRaises(inbox.Conflict):
                 wake.start_probe(self.root, uid(), idle_turn=previous)
             with patch.object(wake.threads, "probe_started_turn", side_effect=[condition]) as check:
@@ -313,8 +314,37 @@ class WakeTests(unittest.TestCase):
                 check.assert_called_once_with(self.root, previous, probe)
             self.assertEqual(result["state"], "confirmed")
             self.assertIs(result["newTurn"], condition is True)
+            if issue:
+                self.assertEqual(result["turnIssue"], issue)
+            else:
+                self.assertNotIn("turnIssue", result)
             self.assertEqual(self.cli(self.root, "status"), result)
+            self.assertNotIn(b"offline", inbox._path().read_bytes())
             self.assertIsNone(wake.probe(self.child))
+
+    def test_legacy_confirmation_has_no_inferred_reason_or_recheck(self):
+        old = uid()
+        with inbox._write(create=True) as db:
+            db.execute("""CREATE TABLE idle_probes (
+                root TEXT NOT NULL, id TEXT NOT NULL, prior TEXT NOT NULL,
+                observed INTEGER, PRIMARY KEY(root, id))""")
+        wake.start_probe(self.root, old, idle_turn=self.turn)
+        with inbox._write() as db:
+            db.execute("UPDATE wake_probes SET confirmed=?", (self.now,))
+            db.execute("UPDATE idle_probes SET observed=0")
+        before = inbox._path().read_bytes()
+        with patch.object(wake.threads, "probe_started_turn", side_effect=AssertionError):
+            legacy = self.cli(self.root, "status")
+            self.assertEqual(self.cli(self.root, "confirm", old), legacy)
+        self.assertEqual(before, inbox._path().read_bytes())
+        self.assertFalse(legacy["newTurn"])
+        self.assertNotIn("turnIssue", legacy)
+        # A new confirmation migrates the shared table without rewriting this receipt.
+        current = uid()
+        wake.start_probe(self.child, current, idle_turn=uid())
+        with patch.object(wake.threads, "probe_started_turn", side_effect=OSError("offline")):
+            self.assertEqual(wake.confirm(self.child, current)["turnIssue"], "read_error")
+        self.assertEqual(self.cli(self.root, "status"), legacy)
 
     def test_probe_expiry_and_cli_identity(self):
         first, second = uid(), uid()
@@ -328,7 +358,9 @@ class WakeTests(unittest.TestCase):
             self.cli(self.child, "confirm", second)
         with self.assertRaises(SystemExit):
             self.cli(self.child, "--root", self.root, "confirm", second)
-        self.assertEqual(self.cli(self.root, "confirm", second)["state"], "confirmed")
+        immediate = self.cli(self.root, "confirm", second)
+        self.assertEqual(immediate["state"], "confirmed")
+        self.assertNotIn("turnIssue", immediate)
         self.assertEqual(inbox.list_items(self.root), [])
 
     def test_wait_is_passive_exclusive_and_gives_delivery_its_own_window(self):
@@ -436,6 +468,7 @@ class WakeTests(unittest.TestCase):
         wake.start_probe(self.root, probe, idle_turn=self.turn, waiting=True)
         with patch.object(wake.threads, "probe_started_turn", return_value=False):
             confirmed = wake.confirm(self.root, probe)
+        self.assertEqual(confirmed["turnIssue"], "no_match")
         self.assertEqual(wake.delivery(self.root, probe, "unknown"), confirmed)
         self.assertNotIn("delivery", confirmed)
         new = uid()

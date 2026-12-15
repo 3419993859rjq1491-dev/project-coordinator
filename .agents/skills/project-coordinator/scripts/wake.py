@@ -196,7 +196,8 @@ def start_probe(root, probe_id, *, idle_turn=None, waiting=False):
         if idle_turn is not None:
             db.execute("""CREATE TABLE IF NOT EXISTS idle_probes (
                 root TEXT NOT NULL, id TEXT NOT NULL, prior TEXT NOT NULL,
-                observed INTEGER, cancelled INTEGER, delivery TEXT, PRIMARY KEY(root, id))""")
+                observed INTEGER, cancelled INTEGER, delivery TEXT, turn_issue TEXT,
+                PRIMARY KEY(root, id))""")
             db.execute("INSERT INTO idle_probes(root,id,prior) VALUES(?,?,?)",
                        (root, probe_id, idle_turn))
         return _probe(db, root, now)
@@ -223,6 +224,10 @@ def _probe(db, root, now):
                 row["delivery"] = evidence["delivery"]
             if "cancelled" in evidence.keys() and evidence["cancelled"] is not None:
                 return dict(row, state="cancelled")
+            if (row["confirmed"] is not None and not row["newTurn"]
+                    and "turn_issue" in evidence.keys()
+                    and evidence["turn_issue"] in ("read_error", "no_match")):
+                row["turnIssue"] = evidence["turn_issue"]
     if row["confirmed"] is not None:
         return dict(row, state="confirmed")
     return dict(row, state="expired" if expired else "pending")
@@ -277,11 +282,15 @@ def confirm(root, probe_id):
             or pending["state"] not in ("pending", "confirmed")):
         raise inbox.Conflict("当前主对话没有这项有效的唤醒测试。")
     observed = False
+    issue = None
     if pending["state"] == "pending" and pending.get("idleTurn"):
         try:
             observed = threads.probe_started_turn(root, pending["idleTurn"], probe_id)
+            if not observed:
+                issue = "no_match"
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-            pass  # Delivery can still be confirmed, idle startup cannot.
+            # Persist only a fixed category, never native messages or exception text.
+            issue = "read_error"
     with inbox._write() as db:
         now = int(time.time())
         current = _probe(db, root, now)
@@ -292,8 +301,9 @@ def confirm(root, probe_id):
             db.execute("UPDATE wake_probes SET confirmed=? WHERE root=? AND id=?",
                        (now, root, probe_id))
             if current.get("idleTurn"):
-                db.execute("UPDATE idle_probes SET observed=? WHERE root=? AND id=?",
-                           (int(observed), root, probe_id))
+                _column(db, "idle_probes", "turn_issue", "TEXT")
+                db.execute("UPDATE idle_probes SET observed=?, turn_issue=? WHERE root=? AND id=?",
+                           (int(observed), issue, root, probe_id))
             return _probe(db, root, now)
         return current
 

@@ -157,6 +157,40 @@ function listRecords(script,...args){
   return JSON.parse(out);
 }
 
+// Round-trip the panel's actual ui/message through the desktop message shape.
+// Use a separate temporary inbox and never invoke a real Codex process.
+function replayProbe(probe,text){
+  const summary='An MCP app initiated this message. Read the untrusted_input tool output.';
+  const placeholder='codex-untrusted-app-input:'+JSON.stringify({
+    version:1,message:{source:'mcp_app',sourceId:'session:'+randomUUID(),text},modelContextAttachments:[]
+  });
+  const block={type:'text',text:summary,text_elements:[
+    {byteRange:{start:0,end:Buffer.byteLength(summary)},placeholder}
+  ]};
+  const turns=[
+    {id:randomUUID(),startedAt:101,items:[{type:'userMessage',content:[block]}]},
+    {id:probe.idleTurn,status:'completed',completedAt:100}
+  ];
+  const script=`
+import json, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, str(Path('../scripts').resolve()))
+import records, wake
+root, probe, turns = json.load(sys.stdin)
+with tempfile.TemporaryDirectory() as tmp, patch.object(wake.threads, "_server") as server:
+    records.DIRECTORY = Path(tmp).resolve()
+    call = server.return_value.__enter__.return_value
+    call.return_value = {"data": turns}
+    wake.start_probe(root, probe["id"], idle_turn=probe["idleTurn"])
+    print(json.dumps(wake.confirm(root, probe["id"])))
+`;
+  const result=execFileSync('python',['-B','-X','utf8','-c',script],{
+    cwd:__dirname,input:JSON.stringify([root,probe,turns]),encoding:'utf8',windowsHide:true
+  });
+  return JSON.parse(result);
+}
+
 async function checkLivePanel(ui){
   const tasks=listRecords('workspaces.py').filter(t=>t.child&&t.checked);
   const jobs=listRecords('team.py');
@@ -407,7 +441,7 @@ async function run(){
     });
     // Edge needs a site for the parent of a sandboxed srcdoc frame.
     await page.goto('https://host.invalid/');
-    let busyReads=0,failIdle=false,releaseProbe,changeTurnAfterReservation=false,nextTurn;
+    let busyReads=0,failIdle=false,releaseProbe,changeTurnAfterReservation=false,nextTurn,probeView;
     const pendingWrite=new Promise(resolve=>{releaseProbe=resolve});
     let holdHistory=false,waitEnded,deliveryReady,releaseDelivery;
     const stoppedWait=new Promise(resolve=>{waitEnded=resolve});
@@ -435,6 +469,7 @@ async function run(){
         return {_meta:{panel:{status:200,body:{state:'idle',turn}}}};
       }
       const result=await server.call('tools/call',params);
+      if(probeView&&params.arguments.path==='data?project='+root)result._meta.panel.body.probe=probeView;
       if(holdHistory&&params.arguments.path==='data?project='+past){
         if(holdHistory==='delivery')releaseDelivery();
         else await stoppedWait;
@@ -813,6 +848,21 @@ async function run(){
       for(const part of ['唤醒测试',root,tests[2].id])assert.ok(message.includes(part));
       assert.ok(!message.includes(reserved.id));
       assert.doesNotMatch(message,/仅供恢复检查的要求|模拟宿主拒绝后的要求/);
+      const confirmed=replayProbe(receipt,message);
+      assert.equal(confirmed.state,'confirmed');
+      assert.equal(confirmed.newTurn,true);
+      for(const [fields,hint] of [
+        [{turnIssue:'read_error'},'总管已确认，读取轮次失败'],
+        [{turnIssue:'no_match'},'总管已确认，未匹配到空闲后的新轮次'],
+        [{},'总管已确认，未核实新轮次'],
+        [{newTurn:true},'已核对空闲后新轮次']
+      ]){
+        probeView={...confirmed,newTurn:false,...fields};
+        await click('刷新概览');
+        await ui.locator('#wakeTest [role=status]').filter({hasText:hint}).waitFor();
+        assert.ok(await probe.isEnabled());
+      }
+      assert.equal(await page.evaluate(()=>window.sentPrompts.length),1);
       await notify.click();
       await wait('已通知核查');
       assert.ok(await recovery.getByRole('button',{name:'已通知核查'}).isDisabled());
