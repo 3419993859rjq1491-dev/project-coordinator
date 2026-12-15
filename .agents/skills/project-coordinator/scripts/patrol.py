@@ -312,7 +312,9 @@ def _ledger_path():
 def reservations(root):
     """A missing ledger is empty. Unreadable reservations must not be ignored."""
     path = _ledger_path()
-    if not path.exists():
+    try:
+        path.stat()
+    except FileNotFoundError:
         return []
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         return _attempts(db, root)
