@@ -107,7 +107,7 @@ def snapshot(root, selected=None, *, include_catalog=False):
             "progress": status_note,
             "changeToken": None if historical else _change_token(root, version, status_note),
             "recovery": followups, "probe": None if historical else wake.probe(root),
-            "idleWake": not historical,
+            "idleWake": not historical, "probeTrace": not historical,
             "focus": context.get("focus", ""), "notes": context.get("notes", []),
             "files": context.get("files", [])}
 
@@ -196,16 +196,30 @@ class Panel:
                 raise inbox.Conflict("主对话轮次已变化，请重新核对。")
 
         if kind == "probe":
-            if set(payload) == {"id", "state"} and payload["state"] == "cancelled" and not idle_turn:
+            fields = set(payload)
+            if fields == {"id", "wait"} and not idle_turn:
+                if payload["wait"] == "start":
+                    test = wake.wait_probe(self.root, payload["id"])
+                elif payload["wait"] in ("cancelled", "unavailable"):
+                    test = wake.end_wait(self.root, payload["id"], payload["wait"])
+                else:
+                    raise ValueError
+            elif fields == {"id", "delivery"} and not idle_turn:
+                if payload["delivery"] not in ("accepted", "unknown"):
+                    raise ValueError
+                test = wake.delivery(self.root, payload["id"], payload["delivery"])
+            elif fields == {"id", "state"} and payload["state"] == "cancelled" and not idle_turn:
                 test = wake.cancel_probe(self.root, payload["id"])
+            else:
+                waiting = fields == {"id", "wait"} and payload["wait"] == "ready" and bool(idle_turn)
+                if fields != {"id"} and not waiting:
+                    raise ValueError
+                check_idle()
+                test = wake.start_probe(self.root, payload["id"], idle_turn=idle_turn, waiting=waiting)
                 self.cache = {}
-                return 200, test
-            if set(payload) != {"id"}:
-                raise ValueError
-            check_idle()
-            test = wake.start_probe(self.root, payload["id"], idle_turn=idle_turn)
+                return 201, test
             self.cache = {}
-            return 201, test
+            return 200, test
         if kind == "wake":
             if set(payload) != {"requestId", "attempt", "state"}:
                 raise ValueError

@@ -331,6 +331,136 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(self.cli(self.root, "confirm", second)["state"], "confirmed")
         self.assertEqual(inbox.list_items(self.root), [])
 
+    def test_wait_is_passive_exclusive_and_gives_delivery_its_own_window(self):
+        probe = uid()
+        waiting = wake.wait_probe(self.root, probe)
+        self.assertEqual(waiting, dict(id=probe, created=self.now, confirmed=None, state="waiting"))
+        before = inbox._path().read_bytes()
+        with patch.object(wake.threads, "_server", side_effect=AssertionError):
+            self.assertEqual(self.cli(self.root, "status"), waiting)
+            self.assertIsNone(wake.probe(self.child))
+        self.assertEqual(before, inbox._path().read_bytes())
+        for action in (lambda: wake.wait_probe(self.root, uid()),
+                       lambda: wake.start_probe(self.root, probe),
+                       lambda: wake.start_probe(self.root, uid(), idle_turn=self.turn),
+                       lambda: wake.start_probe(self.root, uid(), idle_turn=self.turn, waiting=True),
+                       lambda: wake.start_probe(self.child, probe, idle_turn=self.turn, waiting=True),
+                       lambda: wake.cancel_probe(self.root, probe),
+                       lambda: wake.delivery(self.root, probe, "accepted"),
+                       lambda: wake.confirm(self.root, probe)):
+            with self.assertRaises(inbox.Conflict):
+                action()
+        with self.assertRaises(ValueError):
+            wake.start_probe(self.root, probe, waiting=True)
+        self.now += 599
+        self.assertEqual(wake.probe(self.root), waiting)
+        pending = wake.start_probe(self.root, probe, idle_turn=self.turn, waiting=True)
+        self.assertEqual(pending, dict(id=probe, created=self.now, confirmed=None, state="pending",
+                                       idleTurn=self.turn, newTurn=False))
+        with self.assertRaises(inbox.Conflict):
+            wake.end_wait(self.root, probe, "cancelled")
+        with self.assertRaises(inbox.Conflict):
+            wake.wait_probe(self.root, uid())
+        self.now += 599
+        self.assertEqual(wake.probe(self.root), pending)
+        self.now += 1
+        self.assertEqual(wake.probe(self.root)["state"], "expired")
+        with self.assertRaises(inbox.Conflict):
+            wake.delivery(self.root, probe, "unknown")
+
+    def test_wait_endings_and_expiry_never_reactivate_a_saved_id(self):
+        for state in ("unavailable", "cancelled", "wait_expired"):
+            probe = uid()
+            wake.wait_probe(self.root, probe)
+            with self.assertRaises(ValueError):
+                wake.end_wait(self.root, probe, "pending")
+            with self.assertRaises(inbox.Conflict):
+                wake.end_wait(self.root, uid(), "cancelled")
+            if state == "wait_expired":
+                self.now += 600
+            else:
+                self.assertEqual(wake.end_wait(self.root, probe, state)["state"], state)
+            self.assertEqual(self.cli(self.root, "status")["state"], state)
+            with self.assertRaises(inbox.Conflict):
+                wake.end_wait(self.root, probe, "cancelled")
+            with self.assertRaises(inbox.Conflict):
+                wake.confirm(self.root, probe)
+            with self.assertRaises(inbox.Conflict):
+                wake.start_probe(self.root, probe, idle_turn=self.turn, waiting=True)
+            with self.assertRaises(inbox.Conflict):
+                wake.wait_probe(self.root, probe)
+            with self.assertRaises(inbox.Conflict):
+                wake.start_probe(self.root, probe)
+
+    def test_delivery_records_one_host_outcome_never_a_confirmation(self):
+        for outcome in ("accepted", "unknown"):
+            probe = uid()
+            pending = wake.start_probe(self.root, probe, idle_turn=self.turn)
+            with self.assertRaises(ValueError):
+                wake.delivery(self.root, probe, "confirmed")
+            with self.assertRaises(inbox.Conflict):
+                wake.delivery(self.child, probe, outcome)
+            saved = wake.delivery(self.root, probe, outcome)
+            self.assertEqual(saved, dict(pending, delivery=outcome))
+            self.assertEqual(wake.delivery(self.root, probe, outcome), saved)
+            other = "unknown" if outcome == "accepted" else "accepted"
+            with self.assertRaises(inbox.Conflict):
+                wake.delivery(self.root, probe, other)
+            with self.assertRaises(inbox.Conflict):
+                wake.cancel_probe(self.root, probe)
+            with patch.object(wake.threads, "probe_started_turn", return_value=True):
+                confirmed = wake.confirm(self.root, probe)
+            self.assertTrue(confirmed["newTurn"])
+            self.assertEqual(confirmed["delivery"], outcome)
+            self.assertEqual(wake.delivery(self.root, probe, other), confirmed)
+            self.assertEqual(self.cli(self.root, "status"), confirmed)
+        immediate = uid()
+        wake.start_probe(self.root, immediate)
+        for old in (probe, immediate):
+            with self.assertRaises(inbox.Conflict):
+                wake.delivery(self.root, old, "unknown")
+
+    def test_wait_and_promotion_work_with_unmigrated_probe_tables(self):
+        with inbox._write(create=True) as db:
+            db.execute("""CREATE TABLE wake_probes (
+                root TEXT NOT NULL, id TEXT NOT NULL, created INTEGER NOT NULL,
+                confirmed INTEGER, PRIMARY KEY(root, id))""")
+            db.execute("""CREATE TABLE idle_probes (
+                root TEXT NOT NULL, id TEXT NOT NULL, prior TEXT NOT NULL,
+                observed INTEGER, PRIMARY KEY(root, id))""")
+        old = uid()
+        wake.start_probe(self.root, old)
+        wake.confirm(self.root, old)
+        probe = uid()
+        wake.wait_probe(self.root, probe)
+        wake.start_probe(self.root, probe, idle_turn=self.turn, waiting=True)
+        with patch.object(wake.threads, "probe_started_turn", return_value=False):
+            confirmed = wake.confirm(self.root, probe)
+        self.assertEqual(wake.delivery(self.root, probe, "unknown"), confirmed)
+        self.assertNotIn("delivery", confirmed)
+        new = uid()
+        wake.start_probe(self.root, new, idle_turn=self.turn)
+        self.assertEqual(wake.delivery(self.root, new, "accepted")["delivery"], "accepted")
+
+    def test_wait_promotion_and_cancellation_are_mutually_exclusive(self):
+        probe = uid()
+        wake.wait_probe(self.root, probe)
+        barrier = Barrier(2)
+
+        def finish_wait(promote):
+            barrier.wait(timeout=5)
+            try:
+                if promote:
+                    return wake.start_probe(self.root, probe, idle_turn=self.turn, waiting=True)
+                return wake.end_wait(self.root, probe, "cancelled")
+            except inbox.Conflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(finish_wait, [True, False]))
+        self.assertEqual(results.count(None), 1)
+        self.assertEqual(next(r for r in results if r), wake.probe(self.root))
+
 
 if __name__ == "__main__":
     unittest.main()
