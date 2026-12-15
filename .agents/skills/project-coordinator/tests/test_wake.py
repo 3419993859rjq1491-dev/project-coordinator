@@ -301,6 +301,92 @@ class WakeTests(unittest.TestCase):
             wake.main(args)
         return json.loads(out.getvalue())
 
+    def test_recovery_status_does_not_create_files_or_leak_between_children(self):
+        digest = "a" * 64
+        self.assertIsNone(self.cli(self.root, "recovery-status"))
+        self.assertEqual(wake.recovery_views(self.root, {}), ({}, None))
+        self.assertFalse(self.folder.exists())
+        first = wake.begin_recovery(*self.key, digest)
+        other = uid()
+        last = wake.begin_recovery(self.root, other, uid(), digest)
+        before = inbox._path().read_bytes()
+        self.assertEqual(self.cli(self.root, "recovery-status"), last)
+        self.assertEqual(self.cli(self.root, "recovery-status", self.child), first)
+        self.assertEqual(wake.recovery_views(self.root, {self.child: digest}), ({self.child: first}, last))
+        self.assertEqual(wake.recovery_views(self.root, {self.child: "b" * 64}), ({}, last))
+        self.assertIsNone(wake.recovery_status(uid(), self.child))
+        self.assertEqual(inbox.list_items(self.root), [])
+        self.assertIsNone(wake.probe(self.root))
+        self.assertEqual(inbox._path().read_bytes(), before)
+        for key in ((self.root, other, self.request), (uid(), self.child, self.request)):
+            with self.assertRaises(inbox.Conflict):
+                wake.confirm_recovery(*key)
+
+    def test_recovery_concurrent_reservation_one_winner_and_no_automatic_retry(self):
+        digest = "1" * 64
+        barrier = Barrier(5)
+        def reserve(i):
+            barrier.wait(timeout=5)
+            try:
+                return wake.begin_recovery(self.root, self.child, uid(), digest, self.turn if i % 2 else None)
+            except inbox.Conflict:
+                return None
+        with ThreadPoolExecutor(5) as pool:
+            [winner] = [r for r in pool.map(reserve, range(5)) if r]
+        key = self.root, self.child, winner["id"]
+        self.assertEqual(winner["state"], "sending")
+        self.assertEqual(wake.finish_recovery(*key, "unknown")["state"], "unknown")
+        with self.assertRaises(inbox.Conflict):
+            wake.finish_recovery(*key, "cancelled")
+        self.now += 599
+        with self.assertRaises(inbox.Conflict):
+            wake.begin_recovery(*self.key, digest)
+        self.now += 1
+        self.assertEqual(wake.recovery_status(self.root)["state"], "expired")
+        with self.assertRaises(inbox.Conflict):
+            wake.confirm_recovery(*key)
+        with self.assertRaises(inbox.Conflict):
+            wake.begin_recovery(*key, digest)
+        retry = wake.begin_recovery(*self.key, digest)
+        with self.assertRaises(inbox.Conflict):
+            wake.finish_recovery(*key, "accepted")
+        self.assertEqual(wake.recovery_status(self.root), retry)
+
+    def test_recovery_confirm_is_idempotent_and_late_host_reply_does_not_downgrade(self):
+        for i, condition in enumerate((True, False, RuntimeError("secret"))):
+            key = self.root, self.child, uid()
+            wake.begin_recovery(*key, str(i) * 64, self.turn)
+            if i:
+                wake.finish_recovery(*key, "accepted")
+            with patch.object(wake.threads, "recovery_started_turn", side_effect=[condition]) as read:
+                result = self.cli(self.root, "confirm-recovery", *key[1:])
+                self.assertEqual(result, wake.confirm_recovery(*key))
+                read.assert_called_once_with(self.root, self.turn, *key[1:])
+            self.assertEqual(result["state"], "confirmed")
+            self.assertIs(result["newTurn"], condition is True)
+            self.assertEqual(result.get("turnIssue"), (None, "no_match", "read_error")[i])
+            self.assertEqual(wake.finish_recovery(*key, "unknown"), result)
+            self.assertNotIn(b"secret", inbox._path().read_bytes())
+        self.now += 700
+        self.assertEqual(wake.recovery_status(self.root), result)
+        with self.assertRaises(inbox.Conflict):
+            wake.begin_recovery(*self.key, "2" * 64)
+        wake.begin_recovery(*self.key, "3" * 64)
+        with patch.object(wake.threads, "_server", side_effect=AssertionError):
+            self.assertNotIn("newTurn", wake.confirm_recovery(*self.key))
+
+    def test_recovery_cancel_and_replacement_during_native_read(self):
+        digest = "a" * 64
+        wake.begin_recovery(*self.key, digest, self.turn)
+        def replace(*args):
+            self.assertEqual(wake.finish_recovery(*self.key, "cancelled")["state"], "cancelled")
+            wake.begin_recovery(self.root, self.child, uid(), digest)
+            return True
+        with patch.object(wake.threads, "recovery_started_turn", side_effect=replace):
+            with self.assertRaises(inbox.Conflict):
+                wake.confirm_recovery(*self.key)
+        self.assertEqual(wake.recovery_status(self.root)["state"], "sending")
+
     def test_idle_probe_only_asserts_startup_for_matching_initial_message(self):
         for condition, issue in ((True, None), (False, "no_match"), (RuntimeError("offline"), "read_error")):
             previous, probe = uid(), uid()

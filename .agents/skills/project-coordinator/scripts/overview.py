@@ -25,7 +25,7 @@ import team
 import wake
 import workspaces
 from chat import Chat, ChatError, validate
-from threads import PROJECT, idle_status, read_conversation, read_threads
+from threads import PROJECT, idle_status, read_conversation, read_threads, recovery_message
 
 PAGE = Path(__file__).resolve().parents[1] / "assets" / "overview.html"
 _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError, sqlite3.Error)
@@ -60,7 +60,7 @@ def _recovery_checks(root, threads, followups):
     return checks
 
 
-def _recheck(root, path):
+def _recheck(root, path, notice=None):
     """Bypass the panel cache. Re-read local records after the slow native reads."""
     parts = path.split("/")
     if len(parts) not in (2, 3):
@@ -81,6 +81,11 @@ def _recheck(root, path):
     followups = recovery.current(root, threads, requests, board, git)
     if _recovery_checks(root, threads, followups).get(child) != digest:
         return {"state": "hold"}
+    if notice is not None:
+        current = wake.recovery_status(root, child)
+        if (not current or current["id"] != notice or current["state"] != "sending"
+                or current["digest"] != digest or current.get("idleTurn") != turn):
+            return {"state": "hold"}
     return {"state": "idle", "turn": turn} if turn else {"state": "ready"}
 
 
@@ -122,14 +127,17 @@ def snapshot(root, selected=None, *, include_catalog=False):
             pending[tid] = pending.get(tid, 0) + 1
     # Compute before applying per-turn display labels (e.g. accepted).
     followups, checks, problem = [], {}, ""
+    receipts, last_receipt = {}, None
     if not historical and unavailable:
         problem = "无法读取" + "、".join(unavailable) + "，暂时无法核对待恢复任务。"
     elif not historical:
         try:
             followups = recovery.current(root, threads, requests, board, git)
             checks = _recovery_checks(root, threads, followups)
+            receipts, last_receipt = wake.recovery_views(root, checks)
         except _READ_ERRORS:
-            problem = "无法核对待恢复任务，请在主对话中检查巡检记录。"
+            checks = {}
+            problem = "无法核对待恢复任务，请在主对话中检查巡检记录和通知回执。"
     for task in threads:
         task["pending"] = pending.get(task["id"], 0)
         note = notes.get(task["id"], {})
@@ -170,6 +178,7 @@ def snapshot(root, selected=None, *, include_catalog=False):
             "progress": status_note,
             "changeToken": None if historical else _change_token(root, version, status_note),
             "recovery": followups, "recoveryChecks": checks, "recoveryProblem": problem,
+            "recoveryReceipts": receipts, "lastRecoveryReceipt": last_receipt,
             "probe": None if historical else wake.probe(root),
             "idleWake": not historical, "probeTrace": not historical,
             "focus": context.get("focus", ""), "notes": context.get("notes", []),
@@ -207,10 +216,14 @@ class Panel:
         try:
             route, _, query = path.partition("?")
             kind, _, tid = route.partition("/")
-            if kind in ("probe", "wake", "idle", "recheck") and not bound:
+            if kind in ("probe", "wake", "idle", "recheck", "receipt") and not bound:
                 return 403, {"error": "仅支持已绑定主对话的原生侧栏。"}
-            if kind == "recheck" and path == route and not writing:
-                return 200, _recheck(self.root, tid)
+            if kind == "recheck" and not writing:
+                if path == route:
+                    return 200, _recheck(self.root, tid)
+                if query.startswith("notice="):
+                    return 200, _recheck(self.root, tid, inbox._identifier(query[7:]))
+                raise LookupError
             if path == "idle" and not writing:
                 return 200, idle_status(self.root)
             if kind == "idle" and path == route and not writing:
@@ -226,9 +239,11 @@ class Panel:
                 return 200, status
             if path == "changes" and not writing:
                 return 200, {"root": self.root, "changeToken": change_token(self.root)}
-            if kind in ("request", "cancel", "thread", "chat", "wake"):
+            if kind in ("request", "cancel", "thread", "chat", "wake", "receipt"):
                 if str(UUID(tid)) != tid or tid == self.root:
                     raise ValueError
+                if kind == "receipt" and (path != route or not writing):
+                    raise LookupError
             elif route not in ("record", "data", "probe"):
                 return 404, {"error": "未找到面板操作。"}
             with self.lock:
@@ -252,15 +267,33 @@ class Panel:
 
     def write(self, kind, tid, payload):
         idle_turn = None
-        if "idleTurn" in payload and kind in ("probe", "wake"):
+        if "idleTurn" in payload and kind in ("probe", "wake", "receipt"):
             payload = payload.copy()
             idle_turn = inbox._identifier(payload.pop("idleTurn"))
-            if kind == "wake" and payload.get("state") != "sending":
+            if kind != "probe" and payload.get("state") != "sending":
                 raise ValueError
         def check_idle():
             if idle_turn and idle_status(self.root) != {"state": "idle", "turn": idle_turn}:
                 raise inbox.Conflict("主对话轮次已变化，请重新核对。")
 
+        if kind == "receipt":
+            notice = inbox._identifier(payload.get("id"))
+            state = payload.get("state")
+            if state == "sending" and set(payload) == {"id", "digest", "state"}:
+                digest = payload["digest"]
+                if not isinstance(digest, str) or len(digest) != 64:
+                    raise ValueError
+                path = f"{tid}/{digest}" + (f"/{idle_turn}" if idle_turn else "")
+                if _recheck(self.root, path)["state"] == "hold":
+                    raise inbox.Conflict("核查对象或轮次已变化，请刷新后核对。")
+                result = wake.begin_recovery(self.root, tid, notice, digest, idle_turn)
+                result["message"] = recovery_message(self.root, tid, notice)
+            elif set(payload) == {"id", "state"}:
+                result = wake.finish_recovery(self.root, tid, notice, state)
+            else:
+                raise ValueError
+            self.cache = {}
+            return 200, result
         if kind == "probe":
             fields = set(payload)
             if fields == {"id", "wait"} and not idle_turn:

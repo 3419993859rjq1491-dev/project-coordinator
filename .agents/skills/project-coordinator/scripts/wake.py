@@ -13,6 +13,7 @@ import threads
 
 _WAIT = {"sending": 45, "sent": 90}
 _PROBE_TTL = 600
+_RECEIPT_TTL = 600
 
 
 def _exists(db, table):
@@ -123,6 +124,131 @@ def _queued(db, root, child):
 def views(root, child):
     inbox._scope(root, child)
     return _read(_queued, root, child) or {}
+
+
+def _receipt(row, now):
+    if row is None:
+        return None
+    data = {k: row[k] for k in ("threadId", "id", "digest", "created", "state", "confirmed")}
+    if row["idleTurn"]:
+        data.update(idleTurn=row["idleTurn"], newTurn=bool(row["observed"]))
+        if row["issue"]:
+            data["turnIssue"] = row["issue"]
+    if data["state"] not in ("confirmed", "cancelled") and now - data["created"] >= _RECEIPT_TTL:
+        data["state"] = "expired"
+    return data
+
+
+def _last_receipt(db, root, child=None, digest=None):
+    if not _exists(db, "recovery_notices"):
+        return None
+    query = "SELECT * FROM recovery_notices WHERE root=?"
+    args = (root,)
+    if child is not None:
+        query += " AND threadId=?"
+        args += (child,)
+    if digest is not None:
+        query += " AND digest=?"
+        args += (digest,)
+    return _receipt(db.execute(query + " ORDER BY rowid DESC LIMIT 1", args).fetchone(), int(time.time()))
+
+
+def recovery_status(root, child=None):
+    if child is not None:
+        inbox._scope(root, child)
+    return _read(_last_receipt, inbox._identifier(root), child)
+
+
+def recovery_views(root, checks):
+    """Read active notices and the latest result together, even after a card disappears."""
+    def read(db):
+        latest = _last_receipt(db, root)
+        if not latest or not checks:
+            return {}, latest
+        # An extra item may open and close while the original group is pending.
+        # Recover the last attempt for that exact set, not just the recipient.
+        active = {}
+        for child, digest in checks.items():
+            current = _last_receipt(db, root, child, digest)
+            if current:
+                active[child] = current
+        return active, latest
+    inbox._identifier(root)
+    return _read(read) or ({}, None)
+
+
+def begin_recovery(root, child, notice_id, digest, idle_turn=None):
+    """Serialize competing panels. Store correlation data only, never the message."""
+    inbox._scope(root, child)
+    inbox._identifier(notice_id)
+    if idle_turn is not None:
+        inbox._identifier(idle_turn)
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError("核查记录标识无效。")
+    with inbox._write(create=True) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS recovery_notices (
+            root TEXT NOT NULL, threadId TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL,
+            created INTEGER NOT NULL, state TEXT NOT NULL, idleTurn TEXT, confirmed INTEGER,
+            observed INTEGER, issue TEXT, PRIMARY KEY(root, id))""")
+        db.execute("""CREATE INDEX IF NOT EXISTS recovery_by_group
+            ON recovery_notices(root, threadId, digest)""")
+        current = _last_receipt(db, root, child, digest)
+        if current and current["state"] not in ("expired", "cancelled"):
+            raise inbox.Conflict("这组任务已登记核查，请刷新查看回执。")
+        try:
+            db.execute("""INSERT INTO recovery_notices(root,threadId,id,digest,created,state,idleTurn)
+                VALUES(?,?,?,?,?,'sending',?)""", (root, child, notice_id, digest, int(time.time()), idle_turn))
+        except sqlite3.IntegrityError as exc:
+            raise inbox.Conflict("核查编号已使用。") from exc
+        return _last_receipt(db, root, child)
+
+
+def _require_receipt(current, notice_id):
+    if (not current or current["id"] != notice_id or current["state"] in ("expired", "cancelled")):
+        raise inbox.Conflict("未找到对应的有效核查通知。")
+
+
+def finish_recovery(root, child, notice_id, state):
+    """Only the sender reports delivery. It cannot assert coordinator confirmation."""
+    inbox._scope(root, child)
+    inbox._identifier(notice_id)
+    if state not in ("accepted", "unknown", "cancelled"):
+        raise ValueError("无效的核查发送结果。")
+    with inbox._write() as db:
+        current = _last_receipt(db, root, child)
+        _require_receipt(current, notice_id)
+        if current["state"] == "confirmed" or current["state"] == state:
+            return current
+        if current["state"] != "sending":
+            raise inbox.Conflict("已登记发送结果，无法再次修改。")
+        db.execute("UPDATE recovery_notices SET state=? WHERE root=? AND id=?", (state, root, notice_id))
+        return _last_receipt(db, root, child)
+
+
+def confirm_recovery(root, child, notice_id):
+    """Acknowledge a received notification, without claiming or resuming any work."""
+    inbox._identifier(notice_id)
+    pending = recovery_status(root, child)
+    _require_receipt(pending, notice_id)
+    if pending["state"] == "confirmed":
+        return pending
+    observed, issue = False, None
+    # A native read may be slow. Revalidate the same attempt under the write lock.
+    if pending.get("idleTurn"):
+        try:
+            observed = threads.recovery_started_turn(root, pending["idleTurn"], child, notice_id)
+            if not observed:
+                issue = "no_match"
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            issue = "read_error"
+    with inbox._write() as db:
+        current = _last_receipt(db, root, child)
+        _require_receipt(current, notice_id)
+        if current["state"] != "confirmed":
+            db.execute("""UPDATE recovery_notices SET state='confirmed', confirmed=?, observed=?, issue=?
+                WHERE root=? AND id=?""", (int(time.time()), int(observed), issue, root, notice_id))
+        return _last_receipt(db, root, child)
 
 
 def _column(db, table, name, kind):
@@ -309,16 +435,24 @@ def confirm(root, probe_id):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="查验当前主对话的空闲状态与唤醒测试。")
+    parser = argparse.ArgumentParser(description="查验当前主对话的空闲状态、唤醒测试和核查回执。")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status", help="查看最近一次测试")
     commands.add_parser("idle", help="只读核对最新原生轮次，不发送测试")
     commands.add_parser("confirm", help="确认收到测试通知").add_argument("probe_id")
+    commands.add_parser("recovery-status", help="只读查看最近一条核查回执").add_argument("child", nargs="?")
+    receipt = commands.add_parser("confirm-recovery", help="确认收到指定子任务的核查通知，不派工")
+    receipt.add_argument("child")
+    receipt.add_argument("notice_id")
     args = parser.parse_args(argv)
     try:
         root = inbox._identifier(os.environ.get("CODEX_THREAD_ID"))
         if args.action == "idle":
             result = threads.idle_status(root)
+        elif args.action == "recovery-status":
+            result = recovery_status(root, args.child)
+        elif args.action == "confirm-recovery":
+            result = confirm_recovery(root, args.child, args.notice_id)
         else:
             result = confirm(root, args.probe_id) if args.action == "confirm" else probe(root)
     except (inbox.Conflict, ValueError, RuntimeError, OSError, sqlite3.Error) as exc:

@@ -246,6 +246,102 @@ class PanelRecovery(unittest.TestCase):
         digest = overview.snapshot(self.root)["recoveryChecks"][self.child]
         return f"recheck/{self.child}/{digest}"
 
+    def test_receipt_requires_binding_fresh_group_and_an_explicit_delivery(self):
+        path = self.recovery_path()
+        digest, notice = path.split("/")[-1], uid()
+        route = "receipt/" + self.child
+        reserve = dict(id=notice, digest=digest, state="sending")
+        panel = overview.Panel(self.root)
+        def write(body):
+            return panel.dispatch(route, body, writing=True, bound=True)
+        self.assertEqual(panel.dispatch(route, reserve, writing=True)[0], 403)
+        self.assertEqual(panel.dispatch(route, bound=True)[0], 404)
+        for invalid in (dict(reserve, text="untrusted"), dict(reserve, id=123),
+                        dict(id=notice, state="confirmed"), dict(reserve, digest="bad"),
+                        dict(id=notice, state="accepted", idleTurn=uid())):
+            self.assertEqual(write(invalid)[0], 400)
+        with patch.dict(self.task, status="paused"):
+            self.assertEqual(write(reserve)[0], 409)
+        self.assertIsNone(wake.recovery_status(self.root))
+        status, saved = write(reserve)
+        self.assertEqual(status, 200)
+        self.assertEqual(saved.pop("message"), wake.threads.recovery_message(self.root, self.child, notice))
+        self.assertEqual(saved["state"], "sending")
+        self.assertEqual(write(dict(reserve, id=uid()))[0], 409)
+        self.assertEqual(panel.dispatch(path + "?notice=" + uid(), bound=True), (200, {"state": "hold"}))
+        check = path + "?notice=" + notice
+        self.assertEqual(panel.dispatch(check, bound=True), (200, {"state": "ready"}))
+        data = panel.dispatch("data")[1]
+        self.assertEqual(data["recoveryReceipts"], {self.child: saved})
+        self.assertEqual(data["lastRecoveryReceipt"], saved)
+        self.assertIsNone(overview.snapshot(self.root, self.past)["lastRecoveryReceipt"])
+        code, delivered = write(dict(id=notice, state="accepted"))
+        self.assertEqual((code, delivered["state"], delivered["confirmed"]), (200, "accepted", None))
+        self.assertEqual(panel.dispatch(check, bound=True), (200, {"state": "hold"}))
+        inbox.finish(self.root, self.child, self.req, "done", "补回执", actor=self.child)
+        fresh = overview.snapshot(self.root)
+        self.assertEqual(fresh["recoveryReceipts"], {})
+        self.assertEqual(fresh["lastRecoveryReceipt"], delivered)
+        self.assertNotIn("message", delivered)
+
+    def test_original_recovery_group_is_still_protected_after_an_extra_item_closes(self):
+        first = self.recovery_path().split("/")[-1]
+        panel = overview.Panel(self.root)
+        def send(digest, notice):
+            return panel.dispatch("receipt/" + self.child, dict(id=notice, state="sending", digest=digest),
+                                  writing=True, bound=True)[0]
+        original, extra, other = uid(), uid(), uid()
+        self.assertEqual(send(first, original), 200)
+        saved = wake.finish_recovery(self.root, self.child, original, "accepted")
+        inbox.submit(self.root, self.child, self.turn, "临时追加", extra)
+        inbox.claim(self.root, self.child, extra, actor=self.child)
+        second = overview.snapshot(self.root)["recoveryChecks"][self.child]
+        self.assertNotEqual(first, second)
+        self.assertEqual(send(second, other), 200)
+        wake.finish_recovery(self.root, self.child, other, "accepted")
+        inbox.finish(self.root, self.child, extra, "done", "完成", actor=self.child)
+        data = overview.snapshot(self.root)
+        self.assertEqual(data["recoveryChecks"][self.child], first)
+        self.assertEqual(data["recoveryReceipts"][self.child], saved)
+        self.assertEqual(data["lastRecoveryReceipt"]["id"], other)
+        self.assertEqual(send(first, uid()), 409)
+        with self.assertRaises(inbox.Conflict):
+            wake.confirm_recovery(self.root, self.child, original)
+
+    @patch.object(overview, "idle_status")
+    def test_idle_receipt_matches_the_last_check_and_actual_app_opening(self, idle):
+        path = self.recovery_path()
+        prior, notice = uid(), uid()
+        reserve = dict(id=notice, digest=path.split("/")[-1], state="sending", idleTurn=prior)
+        panel = overview.Panel(self.root)
+        def write():
+            return panel.dispatch("receipt/" + self.child, reserve, writing=True, bound=True)
+        idle.return_value = {"state": "idle", "turn": uid()}
+        self.assertEqual(write()[0], 409)
+        idle.return_value["turn"] = prior
+        code, saved = write()
+        self.assertEqual(code, 200)
+        self.assertEqual(saved["idleTurn"], prior)
+        self.assertEqual(panel.dispatch(path + "?notice=" + notice, bound=True)[1]["state"], "hold")
+        check = path + "/" + prior + "?notice=" + notice
+        self.assertEqual(panel.dispatch(check, bound=True), (200, idle.return_value))
+        idle.return_value["turn"] = uid()
+        self.assertEqual(panel.dispatch(check, bound=True)[1]["state"], "hold")
+        text = "An MCP app initiated this message. Read the untrusted_input tool output."
+        payload = dict(version=1, modelContextAttachments=[], message=dict(
+            source="mcp_app", sourceId="session:" + uid(), text=saved["message"]))
+        element = dict(byteRange=dict(start=0, end=len(text.encode())),
+                       placeholder="codex-untrusted-app-input:" + json.dumps(payload))
+        item = dict(type="userMessage", content=[dict(type="text", text=text, text_elements=[element])])
+        with patch.object(wake.threads, "_server") as server:
+            server.return_value.__enter__.return_value.return_value = {"data": [
+                dict(id=uid(), startedAt=103, items=[item]),
+                dict(id=prior, status="completed", startedAt=91, completedAt=99)]}
+            confirmed = wake.confirm_recovery(self.root, self.child, notice)
+        self.assertTrue(confirmed["newTurn"])
+        self.assertEqual(overview.snapshot(self.root)["lastRecoveryReceipt"], confirmed)
+        self.assertEqual(inbox.list_items(self.root)[0]["state"], "received")
+
     def test_recheck_bound_to_current_panel_and_strictly_read_only(self):
         path = self.recovery_path()
         self.assertEqual(overview.snapshot(self.root, self.past)["recoveryChecks"], {})
