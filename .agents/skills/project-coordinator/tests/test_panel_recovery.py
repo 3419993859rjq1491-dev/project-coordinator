@@ -165,6 +165,34 @@ class PanelRecovery(unittest.TestCase):
         status.side_effect = withdraw
         self.assertEqual(panel.dispatch(path, bound=True), (200, {"state":"hold"}))
 
+    @patch.object(overview, "idle_status")
+    def test_trace_is_bound_and_delivery_never_confirms_a_probe(self, idle):
+        panel, test, prior = overview.Panel(self.root), uid(), uid()
+        def write(**params):
+            return panel.dispatch("probe", dict(id=test, **params), bound=True, writing=True)
+        self.assertTrue(panel.dispatch("data")[1]["probeTrace"])
+        self.assertFalse(overview.snapshot(self.root, self.past)["probeTrace"])
+        for invalid in (dict(wait="ready"), dict(wait="bad"), dict(delivery="confirmed"),
+                        dict(wait="start", idleTurn=prior), dict(wait="start", text="x")):
+            self.assertEqual(write(**invalid)[0], 400)
+        for body in (dict(wait="start"), dict(wait="ready", idleTurn=prior), dict(delivery="accepted")):
+            self.assertEqual(panel.dispatch("probe", dict(id=test, **body), writing=True)[0], 403)
+        self.assertIsNone(wake.probe(self.root))
+        self.assertEqual(write(wait="start")[1]["state"], "waiting")
+        self.assertEqual(panel.dispatch("data")[1]["probe"]["state"], "waiting")
+        self.assertEqual(write(delivery="accepted")[0], 409)
+        idle.assert_not_called()
+        idle.return_value = {"state": "busy"}
+        self.assertEqual(write(wait="ready", idleTurn=prior)[0], 409)
+        idle.return_value = {"state": "idle", "turn": prior}
+        self.assertEqual(write(wait="ready", idleTurn=prior)[0], 201)
+        self.assertEqual(write(wait="cancelled")[0], 409)
+        code, result = write(delivery="accepted")
+        self.assertEqual((code, result["state"], result["delivery"]), (200, "pending", "accepted"))
+        self.assertIsNone(result["confirmed"])
+        self.assertEqual(result, panel.dispatch("data")[1]["probe"])
+        self.assertEqual(write(state="cancelled")[0], 409)
+
     def test_cancel_unsent_idle_probe_only_from_bound_panel(self):
         panel, prior, test = overview.Panel(self.root), uid(), uid()
         wake.start_probe(self.root, test, idle_turn=prior)

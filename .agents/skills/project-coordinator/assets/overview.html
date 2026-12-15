@@ -518,7 +518,10 @@ function tasks(view){
   }
   $('taskTools').hidden=!list.length;
   function extraPanels(){
-    if(search.value.trim())return;
+    if(search.value.trim()){
+      if(idleWait?.key==='probe'||testing)wakeTest(view);
+      return;
+    }
     if(!data.historical){
       wakeTest(view);
       recoveryList(view);
@@ -642,17 +645,40 @@ async function saveSignal(path,body){
   return value;
 }
 // Arm one explicit, short-lived action. Refreshes cannot arm or replay it.
-let idleWait=null,idleError=null,idlePage=0;
+let idleWait=null,idleError=null,idlePage=0,endingProbe=false;
 function leaveIdlePage(){
   idlePage++;
   stopIdleWait();
   idleError=null;
 }
-function stopIdleWait(problem=''){
-  if(!idleWait)return;
-  clearTimeout(idleWait.timer);
-  idleError=problem?{key:idleWait.key,problem}:null;
+async function endProbeWait(job,reason){
+  // A click on Cancel can precede the reply to the first write.
+  if(endingProbe)return;
+  endingProbe=true;
+  try{
+    await job.registration?.catch(()=>{});
+    const saved=await saveSignal('probe',{id:job.id,wait:reason});
+    if(job.root===data.root&&(!data.probe||data.probe.id===job.id)){
+      data.probe=saved;
+      probeProblem='';
+    }
+  }catch{
+    if(job.root===data.root&&!idleWait)probeProblem='等待记录未确认，请刷新核对。';
+  }finally{
+    endingProbe=false;
+    if(job.root===data.root&&!idleWait&&!testing){
+      render();
+      void refresh(job.root,true);
+    }
+  }
+}
+function stopIdleWait(problem='',reason='cancelled'){
+  const job=idleWait;
+  if(!job)return;
+  clearTimeout(job.timer);
+  idleError=problem?{key:job.key,problem}:null;
   idleWait=null;
+  if(job.id&&reason)void endProbeWait(job,reason);
 }
 async function readIdle(path='idle'){
   const res=await panelRequest(path,{cache:'no-store',signal:AbortSignal.timeout(12000)});
@@ -674,24 +700,50 @@ function idleButton(key,label,deliver){
   const control=button('action',armed?'取消等待':label,()=>{
     if(armed){stopIdleWait();render();return}
     if(idleWait||!canNotifyHere()||document.hidden)return;
-    const job=idleWait={key,root:data.root,page:idlePage,expires:Date.now()+600000};
+    const job=idleWait={key,root:data.root,page:idlePage,retries:0,expires:Date.now()+600000};
+    if(key==='probe'&&data.probeTrace){
+      job.id=crypto.randomUUID();
+      job.registration=saveSignal('probe',{id:job.id,wait:'start'});
+      probeProblem='';
+    }
     idleError=null;
     render();
     async function check(){
       if(idleWait!==job)return;
       try{
-        const status=await readIdle();
+        if(job.registration){
+          const saved=await job.registration;
+          if(idleWait!==job)return;
+          if(saved.id!==job.id||saved.state!=='waiting')throw Error();
+          job.registration=null;
+          data.probe=saved;
+          render();
+        }
+        let status;
+        try{status=await readIdle()}
+        catch(error){
+          // Only retry read-only checks. A failed host message is never replayed.
+          if(!job.id||idleWait!==job||document.hidden||job.retries>=2||
+             Date.now()+5000>=job.expires||!canNotifyHere())throw error;
+          job.retries++;
+          job.timer=setTimeout(check,5000);
+          render();return;
+        }
         if(idleWait!==job)return;
+        if(job.retries){job.retries=0;render()}
         if(document.hidden||job.root!==data.root||!canNotifyHere())throw Error();
         if(Date.now()>=job.expires){
-          stopIdleWait('等待已超时，未发送。');render();return;
+          stopIdleWait('等待已超时，未发送。','unavailable');render();return;
         }
         if(status.state==='busy'){job.timer=setTimeout(check,5000);return}
         if(status.state!=='idle'||!status.turn)throw Error();
-        stopIdleWait();
+        stopIdleWait('',null);
         void deliver(status.turn,job);
       }catch{
-        if(idleWait===job){stopIdleWait('无法确认主对话空闲，未发送。');render()}
+        if(idleWait===job){
+          stopIdleWait(job.registration?'未能确认等待登记，测试未发送。':'无法确认主对话空闲，未发送。','unavailable');
+          render();
+        }
       }
     }
     void check();
@@ -709,21 +761,26 @@ function wakeTest(view){
     view.append(box);return;
   }
   const probe=data.probe;
-  let hint='仅验证主对话能否收到消息，不派工。';
+  const waiting=probe?.state==='waiting';
+  let hint=data.probeTrace?'空闲测试会记录等待和发送状态，不派工。':'仅验证主对话能否收到消息，不派工。';
   if(probe?.state==='confirmed')hint=(probe.newTurn?'已核对空闲后新轮次':
     probe.idleTurn?'总管已确认，未核实新轮次':'总管已确认')+' · '+when(probe.confirmed);
-  else if(probe?.state==='pending')hint='等待总管确认';
-  else if(probe?.state==='cancelled')hint='空闲条件已变化，测试未发送，可重新测试。';
+  else if(waiting)hint='已登记等待 · '+when(probe.created)+'。本页不会自动接续。';
+  else if(probe?.state==='pending')hint=probe.delivery==='accepted'?'桌面端已接收，等待总管确认':
+    probe.delivery==='unknown'?'发送结果未知，请等待回执，勿重复发送。':'等待总管确认';
+  else if(probe?.state==='cancelled')hint=probe.idleTurn?'空闲条件已变化，测试未发送，可重新测试。':'已取消等待，测试未发送。';
+  else if(probe?.state==='unavailable')hint='无法确认空闲状态，测试未发送。';
+  else if(probe?.state==='wait_expired')hint='等待已过期，测试未发送。';
   else if(probe?.state==='expired')hint='10 分钟内未收到确认，可重新测试。';
   const pending=probe?.state==='pending';
-  if(pending&&probeProblem)hint='发送结果未确认，10 分钟内未收到回执才可重试。';
+  if(pending&&probeProblem&&!probe.delivery)hint='发送结果未确认，10 分钟内未收到回执才可重试。';
   async function sendTest(idleTurn,job){
     if(testing||!canNotifyHere())return;
-    const root=data.root,id=crypto.randomUUID();
+    const root=data.root,id=job?.id||crypto.randomUUID();
     testing=true;probeProblem='';idleError=null;
     render(); // Replace the wait/cancel controls before starting the write.
     try{
-      const saved=await saveSignal('probe',{id,idleTurn});
+      const saved=await saveSignal('probe',{id,idleTurn,wait:job?.id?'ready':undefined});
       if(saved.id!==id||saved.state!=='pending'||(idleTurn&&saved.idleTurn!==idleTurn))
         throw Error('测试没有发送，请刷新核对主对话。');
       if(idleTurn&&!await stillIdle(job,idleTurn)){
@@ -734,23 +791,48 @@ function wakeTest(view){
       }
       if(root!==data.root||!canNotifyHere())throw Error('请核对主对话。');
       data.probe=saved;
-      await notifyCoordinator('项目总管唤醒测试（主对话 '+root+'，测试编号 '+id+
-        '）。请核对本主对话的有效测试并确认收到。只回执，不领取或执行任何任务。',root);
-    }catch{probeProblem='未确认发送，请检查主对话后重试。'}
+      let delivery='unknown';
+      try{
+        await notifyCoordinator('项目总管唤醒测试（主对话 '+root+'，测试编号 '+id+
+          '）。请核对本主对话的有效测试并确认收到。只回执，不领取或执行任何任务。',root);
+        delivery='accepted';
+      }finally{
+        if(job?.id){
+          const receipt=await saveSignal('probe',{id,delivery});
+          if(root===data.root&&data.probe?.id===id)data.probe=receipt;
+        }
+      }
+    }catch{
+      probeProblem='未确认发送，请先核对当前记录。';
+      if(job?.id&&data.probe?.id===id&&data.probe.state==='waiting')
+        await endProbeWait(job,'unavailable');
+    }
     finally{
       testing=false;
       if(root===data.root){render();void refresh(root,true)}
     }
   }
   const test=button('action','测试唤醒',()=>sendTest());
-  test.disabled=testing||pending||!!idleWait;
+  test.disabled=testing||pending||waiting||endingProbe||!!idleWait;
   test.title='向本主对话发送一次只读测试，确认窗口为 10 分钟';
   const status=elem('span','',testing?'正在发送测试…':
     pending||probe?.state==='confirmed'?hint:probeProblem||hint);
   status.setAttribute('role','status');
   box.append(status,test);
+  if(endingProbe){
+    status.textContent='正在结束等待…';
+    view.append(box);return;
+  }
   if(data.idleWake&&!testing&&!pending){
-    if(idleWait)status.textContent='等待主对话完成 · 仅此页，最长 10 分钟';
+    if(waiting&&!idleWait){
+      box.append(button('action','结束上次等待',e=>{
+        e.currentTarget.disabled=true;
+        void endProbeWait({id:probe.id,root:data.root},'cancelled');
+      }));
+      view.append(box);return;
+    }
+    if(idleWait)status.textContent=idleWait.registration?'正在登记等待…':
+      idleWait.retries?'连接暂时中断，正在重试空闲检查 · '+idleWait.retries+'/2':'等待主对话完成 · 仅此页，最长 10 分钟';
     else if(idleError?.key==='probe')status.textContent=idleError.problem;
     box.append(idleButton('probe','空闲后测试',sendTest));
   }
@@ -1434,6 +1516,7 @@ async function refresh(target=data?.root,force=false){
       for(const id of newTasks)if(!available.has(id))newTasks.delete(id);
       for(const id of available)if(!previous.has(id))newTasks.add(id);
     }
+    if(idleWait?.id&&idleWait.id===next.probe?.id&&next.probe.state!=='waiting')stopIdleWait('',null);
     data=next;
     if(!data.historical)activeData=data;
     if(first){
@@ -1461,7 +1544,7 @@ async function refresh(target=data?.root,force=false){
     if(req.signal.aborted)return;
     busy=false;$('project').disabled=false;
     watchChanges(failed);
-    if(!document.hidden)timer=setTimeout(refresh,data?.probe?.state==='pending'?5000:
+    if(!document.hidden)timer=setTimeout(refresh,['pending','waiting'].includes(data?.probe?.state)?5000:
       data?.progress?.state==='working'||data?.threads.some(t=>['running','unknown'].includes(t.status))?12000:45000);
   }
 }

@@ -407,7 +407,7 @@ async function run(){
     });
     // Edge needs a site for the parent of a sandboxed srcdoc frame.
     await page.goto('https://host.invalid/');
-    let busyReads=0,releaseProbe,changeTurnAfterReservation=false,nextTurn;
+    let busyReads=0,failIdle=false,releaseProbe,changeTurnAfterReservation=false,nextTurn;
     const pendingWrite=new Promise(resolve=>{releaseProbe=resolve});
     let delayNotice=false,releaseNotice,registered,finished;
     const deferredNotice=new Promise(resolve=>{releaseNotice=resolve});
@@ -417,6 +417,10 @@ async function run(){
       calls.push(params);
       assert.ok(['coordinator_read','coordinator_update'].includes(params.name));
       if(live)assert.equal(params.name,'coordinator_read','Live checks are read-only');
+      if(params.arguments.path==='idle'&&failIdle){
+        failIdle=false;
+        return {_meta:{panel:{status:503,body:{error:'模拟连接中断'}}}};
+      }
       if(params.arguments.path==='idle'&&busyReads>0){
         busyReads--;
         return {_meta:{panel:{status:200,body:{state:'busy'}}}};
@@ -431,7 +435,7 @@ async function run(){
         nextTurn=randomUUID();
         changeTurnAfterReservation=false;
       }
-      if(params.arguments.path==='probe')await pendingWrite;
+      if(params.arguments.path==='probe'&&params.arguments.body.wait==='ready')await pendingWrite;
       if(delayNotice&&params.arguments.path==='wake/'+second){
         if(params.arguments.body.state==='sending'){
           registered();
@@ -684,6 +688,40 @@ async function run(){
       await wait('首项');
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
 
+      // The wait is visible to a second reader before any test message exists.
+      const readProbe=async()=> (await server.call('tools/call',
+        {name:'coordinator_read',arguments:{root,path:'data'}}))._meta.panel.body.probe;
+      // A different panel's wait remains inspectable, without arming this page.
+      const prior=randomUUID(),idleReads=()=>calls.filter(c=>c.arguments.path==='idle').length;
+      const before=idleReads();
+      const existing=await server.call('tools/call',{name:'coordinator_update',
+        arguments:{root,path:'probe',body:{id:prior,wait:'start'}}});
+      assert.equal(existing._meta.panel.body.state,'waiting');
+      await page.reload();
+      await page.evaluate(mount,{html:contents[0].text,toolResult});
+      await wait('结束上次等待');
+      assert.ok(await probe.isDisabled());
+      assert.equal(await ui.getByRole('button',{name:'空闲后测试'}).count(),0);
+      assert.equal(idleReads(),before);
+      await click('结束上次等待');
+      await wait('已取消等待，测试未发送。');
+      assert.deepEqual(updates('probe'),[{id:prior,wait:'cancelled'}]);
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+
+      busyReads=10;
+      failIdle=true;
+      await click('空闲后测试');
+      await wait('连接暂时中断，正在重试空闲检查 · 1/2');
+      const originalWait=await readProbe();
+      assert.equal(originalWait.state,'waiting');
+      assert.equal(originalWait.id,updates('probe').at(-1).id);
+      await ui.getByText('等待主对话完成 · 仅此页，最长 10 分钟',{exact:true}).waitFor({timeout:10000});
+      assert.equal(idleReads(),before+2);
+      await click('取消等待');
+      await wait('已取消等待，测试未发送。');
+      assert.equal((await readProbe()).state,'cancelled');
+      assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+
       busyReads=1;
       await click('空闲后测试');
       await wait('取消等待');
@@ -698,15 +736,24 @@ async function run(){
       await wait('空闲条件已变化，测试未发送，可重新测试。');
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
       assert.ok(await probe.isEnabled());
-      const [reserved,cancelled]=updates('probe');
+      const [started,reserved,cancelled]=updates('probe').slice(-3);
+      assert.equal(started.wait,'start');
+      assert.equal(reserved.wait,'ready');
+      assert.equal(started.id,reserved.id);
       assert.deepEqual(cancelled,{id:reserved.id,state:'cancelled'});
       await click('空闲后测试');
-      await ui.getByText('等待总管确认',{exact:true}).waitFor({timeout:12000});
+      await ui.getByText('桌面端已接收，等待总管确认',{exact:true}).waitFor({timeout:12000});
       assert.ok(await probe.isDisabled());
-      const tests=updates('probe');
+      const tests=updates('probe').slice(-3);
       assert.equal(tests.length,3);
       assert.ok(tests[2].id&&tests[2].id!==reserved.id);
-      assert.equal(tests[2].idleTurn,wakes[0].idleTurn);
+      assert.deepEqual(tests.map(x=>x.id),Array(3).fill(tests[2].id));
+      assert.equal(tests[1].idleTurn,wakes[0].idleTurn);
+      assert.equal(tests[2].delivery,'accepted');
+      const receipt=await readProbe();
+      assert.equal(receipt.delivery,'accepted');
+      assert.equal(receipt.state,'pending');
+      assert.equal(receipt.confirmed,null);
       const prompts=await page.evaluate(()=>window.sentPrompts);
       assert.equal(prompts.length,1);
       const message=prompts[0].content[0].text;
@@ -725,7 +772,7 @@ async function run(){
     const changes=Array.from({length:unbound?1:2},()=>['request/'+second,'cancel/'+second]).flat();
     if(!unbound)changes.push('request/'+second);
     const expected=['chat/'+first,...changes,'chat/'+first,'record'];
-    if(!unbound)expected.push('cancel/'+second,'probe','probe','probe');
+    if(!unbound)expected.push('cancel/'+second,...Array(9).fill('probe'));
     assert.deepEqual(calls.filter(c=>c.name==='coordinator_update').map(c=>c.arguments.path)
       .filter(path=>path!=='wake/'+second),expected);
     if(!unbound){
