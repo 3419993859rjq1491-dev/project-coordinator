@@ -147,6 +147,17 @@ class Panel:
                 return 403, {"error": "仅支持已绑定主对话的原生侧栏。"}
             if path == "idle" and not writing:
                 return 200, idle_status(self.root)
+            if kind == "idle" and path == route and not writing:
+                parts = tid.split("/")
+                if len(parts) != 3:
+                    raise LookupError
+                child, request_id, attempt = map(inbox._identifier, parts)
+                inbox._scope(self.root, child)
+                status = idle_status(self.root)
+                # A different panel can withdraw or claim during the native read.
+                if status["state"] == "idle" and not wake.is_sending(self.root, child, request_id, attempt):
+                    return 200, {"state": "hold"}
+                return 200, status
             if path == "changes" and not writing:
                 return 200, {"root": self.root, "changeToken": change_token(self.root)}
             if kind in ("request", "cancel", "thread", "chat", "wake"):
@@ -185,6 +196,10 @@ class Panel:
                 raise inbox.Conflict("主对话轮次已变化，请重新核对。")
 
         if kind == "probe":
+            if set(payload) == {"id", "state"} and payload["state"] == "cancelled" and not idle_turn:
+                test = wake.cancel_probe(self.root, payload["id"])
+                self.cache = {}
+                return 200, test
             if set(payload) != {"id"}:
                 raise ValueError
             check_idle()
