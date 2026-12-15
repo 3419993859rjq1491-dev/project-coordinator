@@ -260,6 +260,68 @@ function mount({html,toolResult,split=false}){
   document.body.append(frame);
 }
 
+async function checkReturn(page,ui){
+  // Delay both reads on the host side, so a cancelled call can still reply.
+  await page.evaluate(id=>{
+    const forward=window.forwardTool;
+    window.pending=[];
+    window.forwardTool=async params=>{
+      const path=params.arguments.path,answer=await forward(params);
+      const history=path.startsWith('thread/'+id+'?');
+      if(history||path==='chat/'+id){
+        const long=await new Promise(resolve=>window.pending.push(resolve));
+        const text=history?'历史回复':'追问回复';
+        answer._meta.panel.body.messages=long?Array.from({length:history?500:20},(_,i)=>({
+          id:String(i),role:'agent',text:text+i+' **示例** '+('长消息内容 '.repeat(30))
+        })):[{id:'late',role:'agent',text:'过期的'+text}];
+      }
+      return answer;
+    };
+    window.restoreTools=()=>{window.forwardTool=forward};
+  },second);
+  const host=page.locator('input'),main=ui.locator('main');
+  const open=async count=>{
+    await ui.getByRole('button',{name:/^次项 /}).click({timeout:2500});
+    await page.waitForFunction(n=>window.pending.length===n,count);
+  };
+  const timings=[];
+  const back=async()=>{
+    const start=Date.now();
+    await ui.getByRole('button',{name:/^总览 4/}).click({timeout:2500});
+    const clicked=Date.now();
+    const tree=await main.ariaSnapshot({timeout:2500});
+    timings.push({click:clicked-start,snapshot:Date.now()-clicked});
+    assert.match(tree,/搜索任务/);
+    assert.doesNotMatch(tree,/历史回复|追问回复/);
+    assert.equal(await ui.locator('.task').count(),4);
+  };
+  await open(2);
+  await back(); // Neither read has returned.
+  await open(4);
+  await host.fill('继续在主对话输入');
+  await page.evaluate(()=>window.pending.splice(2).forEach(resolve=>resolve(true)));
+  await ui.getByText(/^历史回复499 /).waitFor();
+  await ui.getByText(/^追问回复19 /).waitFor();
+  await page.evaluate(()=>window.pending.splice(0).forEach(resolve=>resolve(false)));
+  const tree=await main.ariaSnapshot({timeout:2500});
+  assert.match(tree,/历史回复499/);
+  assert.match(tree,/追问回复19/);
+  assert.doesNotMatch(tree,/过期的/);
+  assert.ok(await host.evaluate(el=>el===document.activeElement&&el.value==='继续在主对话输入'));
+  await back();
+  await open(2);
+  await back();
+  await host.focus();
+  await page.evaluate(()=>{
+    window.pending.splice(0).forEach(resolve=>resolve(false));
+    window.restoreTools();
+  });
+  assert.doesNotMatch(await main.ariaSnapshot(),/过期的/);
+  assert.ok(await host.evaluate(el=>el===document.activeElement));
+  assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+  console.log('Delayed reads and 520 messages, return to overview (ms)',timings);
+}
+
 async function checkSplit(page,ui){
   const draft=ui.locator('#draft'),host=page.locator('input');
   const text='保留\n多行\n草稿\n调整\n分屏';
@@ -419,6 +481,7 @@ async function run(){
     await ui.locator('#project').selectOption(root);
     await wait('首项');
     await checkProgress();
+    if(!unbound)await checkReturn(page,ui);
     const board=ui.locator('#teamBoard .team-item');
     assert.equal(await board.count(),2);
     assert.deepEqual(await board.locator('strong').allTextContents(),['汇总金额','导出汇总']);

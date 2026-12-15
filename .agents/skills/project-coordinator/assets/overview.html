@@ -379,7 +379,7 @@ content.addEventListener('scroll',()=>{followEnd=nearEnd(content)});
 new ResizeObserver(()=>{
   if(selected&&followEnd)content.scrollTop=content.scrollHeight;
 }).observe(content);
-function stopPolling(){clearTimeout(chatTimer);chatRequest?.abort()}
+function stopPolling(){clearTimeout(chatTimer);chatRequest?.abort();chatRequest=null}
 const folded=new Set();
 function current(){return data?.threads.find(t=>t.id===selected)}
 function select(id,page='tasks'){
@@ -908,10 +908,9 @@ function detail(view,t){
   if(!data.historical)view.append(branchView(t));
 }
 async function loadHistory(id,cursor=''){
-  if(current()?.savedOnly||(!cursor&&historyRequest?.older))return;
+  if(current()?.savedOnly)return;
   historyRequest?.abort();
   const req=new AbortController();historyRequest=req;
-  req.older=!!cursor;
   const old=historyById.get(id);let value;
   try{
     const args=new URLSearchParams({project:data.root,cursor});
@@ -1051,7 +1050,7 @@ async function loadChat(id){
   }catch(err){
     if(req.signal.aborted||selected!==id)return;
     state.problem=err.name==='Error'?err.message:'分支同步失败，请稍后刷新。';updateSide(id);
-  }
+  }finally{if(chatRequest===req)chatRequest=null}
   pollWhileBusy(id);
 }
 async function submitRequest(t,body,route){
@@ -1422,7 +1421,12 @@ async function refresh(target=data?.root,force=false){
       else if(location.hash==='#context')tab='context';
     }
     if(changed||force)render(first);
-    if(selected){loadHistory(selected);loadChat(selected)}
+    // Overview refreshes can be faster than these reads' own deadlines.
+    // Let the current reads finish. Navigation still cancels them immediately.
+    if(selected){
+      if(!historyRequest)loadHistory(selected);
+      if(!chatRequest)loadChat(selected);
+    }
     if(!data.historical)for(const {id} of data.threads)if(id!==selected&&chats.has(id))pollWhileBusy(id);
     $('sync').textContent=new Date(data.synced*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})+' 已同步';
     $('error').hidden=true;

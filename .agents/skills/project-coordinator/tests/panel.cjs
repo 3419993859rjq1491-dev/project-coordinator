@@ -98,6 +98,10 @@ async function checkDispatch(page,url){
     window.arrival=snapshot.threads.pop();
     window.reads={data:0,changes:0};
     window.fetch=async(path,options)=>{
+      if(window.stuck&&(path.startsWith('thread/')||path.startsWith('chat/'))){
+        window.stuck.push(path.split('/')[0]);
+        return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason)));
+      }
       if(path==='changes'){
         window.reads.changes++;
         if(window.hold)await new Promise(resolve=>{window.release=resolve});
@@ -161,6 +165,30 @@ async function checkDispatch(page,url){
   await advance(5000,7,5);
   await advance(44999,7,5);
   await advance(1,8,5);
+
+  // A data refresh must not restart pending detail reads before their own
+  // deadlines. Use the test clock for these two native AbortSignal timers.
+  await page.evaluate(()=>{
+    const timeout=AbortSignal.timeout;
+    AbortSignal.timeout=ms=>{
+      if(ms!==9000&&ms!==19000)return timeout(ms);
+      const req=new AbortController();
+      setTimeout(()=>req.abort(new DOMException('Timed out','TimeoutError')),ms);
+      return req.signal;
+    };
+    window.source.probe={state:'pending'};
+    window.stuck=[];
+  });
+  await page.click('#refresh');
+  await page.locator('.task').filter({hasText:'当前任务'}).click();
+  await advance(5000,10,5);
+  assert.deepEqual(await page.evaluate(()=>window.stuck),['thread','chat']);
+  await page.clock.runFor(4000);
+  assert.match(await page.textContent('#warning'),/分支同步失败/);
+  await page.clock.runFor(10000);
+  assert.match(await page.textContent('#entries'),/未能同步完整对话/);
+  await page.getByRole('button',{name:/^总览/}).click({timeout:2500});
+  assert.ok(await search.isVisible());
 }
 async function run(){
   const proc=spawn('python',['-B','-X','utf8','-u','-c',fixture],
