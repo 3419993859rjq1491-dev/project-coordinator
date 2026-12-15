@@ -1,13 +1,19 @@
 """Offline tests for thread discovery and the read-only reply history."""
 
+from io import BytesIO
+import json
 from pathlib import Path
+from queue import Queue
 import sys
+import threading
 import unittest
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import threads
+import overview
+import sidebar
 
 
 def child(name="child", parent="root", **fields):
@@ -25,6 +31,139 @@ def reply(text, **fields):
 def turn(n, **fields):
     return {"id": str(n), "startedAt": 100 + n,
             "items": [reply(str(n), id=f"msg-{n}")], **fields}
+
+
+class SidebarTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.root = str(uuid4())
+
+    def call(self, identifier, path, *, host=None, body=None):
+        args = dict(root=self.root, path=path)
+        if body is not None:
+            args["body"] = body
+        params = dict(name="coordinator_read" if body is None else "coordinator_update",
+                      arguments=args, _meta={"threadId": host or self.root})
+        return json.dumps(dict(jsonrpc="2.0", id=identifier, method="tools/call", params=params)).encode()
+
+    def run_server(self, source):
+        self.received = received = Queue()
+
+        class Sink(BytesIO):
+            def write(self, line):
+                received.put(json.loads(line))
+                return super().write(line)
+
+        sink = Sink()
+        previous = set(threading.enumerate())
+        sidebar.serve(source, sink)
+        self.assertFalse(set(threading.enumerate()) - previous)
+        replies = [json.loads(line) for line in sink.getvalue().splitlines()]
+        by_id = {reply["id"]: reply for reply in replies}
+        self.assertEqual(len(by_id), len(replies))
+        return by_id
+
+    def test_independent_reads_bypass_slow_panel_lock(self):
+        for path in ("data", "thread/" + str(uuid4())):
+            with self.subTest(path=path):
+                started, release = threading.Event(), threading.Event()
+                idle, finish = threading.Event(), threading.Event()
+
+                def scan(*args, **kwargs):
+                    started.set()
+                    if not release.wait(5):
+                        raise TimeoutError
+                    return {"threads": [], "messages": []}
+
+                def status(root):
+                    idle.set()
+                    if not finish.wait(5):
+                        raise TimeoutError
+                    return {"state": "busy"}
+
+                def requests():
+                    try:
+                        yield self.call("slow", path)
+                        self.assertTrue(started.wait(2))
+                        yield self.call("idle", "idle")
+                        self.assertTrue(idle.wait(2))
+                        yield self.call("changes", "changes")
+                        yield self.call("wrong", "changes", host=str(uuid4()))
+                        yield b'{"jsonrpc":"2.0","id":"ping","method":"ping"}'
+                        fast = {self.received.get(timeout=2)["id"] for _ in range(3)}
+                        self.assertEqual(fast, {"ping", "changes", "wrong"})
+                        finish.set()
+                        self.assertEqual(self.received.get(timeout=2)["id"], "idle")
+                        yield self.call("check", "idle/" + "/".join(str(uuid4()) for _ in range(3)))
+                        self.assertEqual(self.received.get(timeout=2)["id"], "check")
+                    finally:
+                        finish.set()
+                        release.set()
+
+                with patch.object(overview, "snapshot", scan), patch.object(overview, "read_conversation", scan), \
+                        patch.object(overview, "idle_status", status), patch.object(overview, "change_token", return_value="ok"):
+                    replies = self.run_server(requests())
+                self.assertEqual(replies.pop("ping")["result"], {})
+                panel = {k: v["result"]["_meta"]["panel"] for k, v in replies.items()}
+                self.assertEqual(panel["changes"]["body"], {"root": self.root, "changeToken": "ok"})
+                self.assertEqual(panel["wrong"]["status"], 403)
+                self.assertEqual(panel["slow"]["status"], 200)
+                for key in ("idle", "check"):
+                    self.assertEqual(panel[key]["body"], {"state": "busy"})
+
+    def test_read_burst_preserves_write_order_and_cleanup(self):
+        started, release = threading.Event(), threading.Event()
+        actions = []
+
+        def read(*args):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return 200, {}
+
+        def write(panel, kind, tid, payload):
+            actions.append(payload["n"])
+            return 200, payload
+
+        def requests():
+            try:
+                yield self.call(0, "data")
+                self.assertTrue(started.wait(2))
+                for n in range(1, 21):
+                    yield self.call(n, "data")
+                for n in (21, 22):
+                    yield self.call(n, "record", body={"n": n})
+                yield b'{"jsonrpc":"2.0","id":23,"method":"ping"}'
+                while self.received.get(timeout=2)["id"] != 23:
+                    pass
+                self.assertEqual(actions, [])
+            finally:
+                release.set()
+
+        def cleanup(panel, closing=False):
+            if closing:
+                actions.append("closed")
+
+        with patch.object(overview.Panel, "read", read), patch.object(overview.Panel, "write", write), \
+                patch.object(overview.Panel, "cleanup", cleanup):
+            replies = self.run_server(requests())
+        self.assertEqual(actions, [21, 22, "closed"])
+        self.assertEqual(set(replies), set(range(24)))
+        self.assertEqual(replies[20]["error"]["code"], -32000)
+        for n in (21, 22):
+            self.assertEqual(replies[n]["result"]["_meta"]["panel"]["body"], {"n": n})
+
+    def test_malformed_notifications_and_errors(self):
+        with patch.object(overview.Panel, "dispatch", side_effect=RuntimeError):
+            replies = self.run_server([
+                b"bad json", b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
+                b'{"jsonrpc":"2.0","id":1,"method":"ping","params":[]}',
+                b'{"jsonrpc":"2.0","id":2,"method":"unknown"}',
+                self.call(3, "idle"), self.call(4, None),
+                b'{"jsonrpc":"2.0","id":5,"method":"ping"}',
+            ])
+        self.assertEqual(replies.pop(5)["result"], {})
+        self.assertEqual({k: v["error"]["code"] for k, v in replies.items()},
+                         {None: -32602, 1: -32602, 2: -32601, 3: -32603, 4: -32602})
 
 
 class IdleTests(unittest.TestCase):

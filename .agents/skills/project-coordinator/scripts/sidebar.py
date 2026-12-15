@@ -2,6 +2,7 @@
 
 import json
 import os
+from queue import Full, Queue
 import sys
 import threading
 from uuid import UUID
@@ -56,6 +57,16 @@ def thread_id(value):
         return None
 
 
+def independent_read(name, args):
+    """Only routes that Panel.dispatch handles outside its mutable state lock."""
+    if name == "coordinator_read" and isinstance(args, dict):
+        path = args.get("path")
+        if path == "changes":
+            return "changes"
+        if isinstance(path, str) and (path == "idle" or path.startswith("idle/")):
+            return "idle"
+
+
 class Sidebar:
     def __init__(self):
         # MCP hosts may start stdio servers without a thread environment. Do
@@ -96,7 +107,10 @@ class Sidebar:
                 if root not in self.panels:
                     self.panels[root] = overview.Panel(root)
                 panel = self.panels[root]
-            panel.cleanup()
+            # Cleanup takes the lock held during slow history and task scans.
+            # The periodic sweep still expires chats during read-only polling.
+            if not independent_read(name, args):
+                panel.cleanup()
             status, data = panel.dispatch(path, args.get("body"), writing=write, bound=bound == root)
         # Widget-only metadata keeps local records out of the model transcript.
         return {"content": [], "_meta": {"panel": {"status": status, "body": data}}}
@@ -131,40 +145,92 @@ class Sidebar:
         raise NotImplementedError
 
 
-def main():
+def serve(source, sink):
     sidebar = Sidebar()
     stopped = threading.Event()
+    output_lock = threading.Lock()
+
+    def send(identifier, **payload):
+        reply = {"jsonrpc": "2.0", "id": identifier, **payload}
+        line = json.dumps(reply, ensure_ascii=False).encode("utf-8", "backslashreplace") + b"\n"
+        with output_lock:
+            try:
+                sink.write(line)
+                sink.flush()
+            except OSError:
+                stopped.set()
+
+    def worker(queue):
+        while True:
+            job = queue.get()
+            if job is None:
+                return
+            identifier, method, params = job
+            try:
+                result = sidebar.handle(method, params)
+                send(identifier, result=result)
+            except NotImplementedError:
+                send(identifier, error={"code": -32601, "message": "Method not found"})
+            except (ValueError, TypeError):
+                send(identifier, error={"code": -32602, "message": "Invalid parameters"})
+            except Exception:
+                send(identifier, error={"code": -32603, "message": "项目总管暂时无法读取数据。"})
 
     def expire():
         while not stopped.wait(30):
             sidebar.cleanup()
 
-    threading.Thread(target=expire, daemon=True).start()
+    # Ordinary requests, including every write, retain their FIFO order. An
+    # idle check can itself start an app-server, so keep local changes separate.
+    queues = {None: Queue(16), "idle": Queue(2), "changes": Queue(8)}
+    workers = [threading.Thread(target=worker, args=(q,)) for q in queues.values()]
+    sweeper = threading.Thread(target=expire)
+    for thread in [*workers, sweeper]:
+        thread.start()
     try:
-        for line in sys.stdin.buffer:
-            reply = {"jsonrpc": "2.0", "id": None}
+        for line in source:
+            if stopped.is_set():
+                break
+            identifier = None
             try:
                 req = json.loads(line)
                 if not isinstance(req, dict) or req.get("jsonrpc") != "2.0":
                     raise ValueError
                 if "id" not in req:
                     continue
-                reply["id"] = req["id"]
+                identifier = req["id"]
                 params = req.get("params", {})
                 if not isinstance(params, dict):
                     raise ValueError
-                reply["result"] = sidebar.handle(req.get("method"), params)
-            except NotImplementedError:
-                reply["error"] = {"code": -32601, "message": "Method not found"}
+                method = req.get("method")
+                if method == "ping":
+                    send(identifier, result={})
+                    continue
+                name = params.get("name") if method == "tools/call" else None
+                kind = independent_read(name, params.get("arguments"))
+                # Keep room for updates even during a burst of read requests.
+                # Only this thread enqueues jobs. Writes wait rather than drop.
+                read = name == "coordinator_read"
+                if read and not kind and queues[None].qsize() >= 8:
+                    raise Full
+                queues[kind].put((identifier, method, params), block=not read)
+            except Full:
+                send(identifier, error={"code": -32000, "message": "面板读取繁忙，请稍后重试。"})
             except (ValueError, TypeError):
-                reply["error"] = {"code": -32602, "message": "Invalid parameters"}
+                send(identifier, error={"code": -32602, "message": "Invalid parameters"})
             except Exception:
-                reply["error"] = {"code": -32603, "message": "项目总管暂时无法读取数据。"}
-            sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=False).encode("utf-8")+b"\n")
-            sys.stdout.buffer.flush()
+                send(identifier, error={"code": -32603, "message": "项目总管暂时无法读取数据。"})
     finally:
         stopped.set()
+        for queue in queues.values():
+            queue.put(None)
+        for thread in [*workers, sweeper]:
+            thread.join()
         sidebar.cleanup(closing=True)
+
+
+def main():
+    serve(sys.stdin.buffer, sys.stdout.buffer)
 
 
 if __name__ == "__main__":
