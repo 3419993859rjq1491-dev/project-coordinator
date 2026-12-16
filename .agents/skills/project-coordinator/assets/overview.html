@@ -667,6 +667,22 @@ async function saveSignal(path,body){
 }
 // Arm one explicit, short-lived action. Refreshes cannot arm or replay it.
 let idleWait=null,idleError=null,idlePage=0,endingProbe=false;
+function panelVisible(){
+  return !document.hidden&&window.innerWidth>0&&window.innerHeight>0;
+}
+function canStartWait(){
+  return !idleWait&&panelVisible()&&canNotifyHere()&&(!busy||syncing?.target===data.root);
+}
+function stillOnPage(job){
+  return panelVisible()&&job.page===idlePage&&job.root===data.root&&
+    Date.now()<job.expires&&canNotifyHere();
+}
+function hideIdlePage(){
+  // A probe or request can be awaiting its final read after dropping idleWait.
+  // Invalidate those jobs too, even if the pane reopens before the reply.
+  idlePage++;
+  if(idleWait){stopIdleWait('面板已隐藏，等待已取消。');render()}
+}
 function leaveIdlePage(){
   idlePage++;
   stopIdleWait();
@@ -712,12 +728,10 @@ async function readIdle(path='idle'){
 }
 async function stillIdle(job,turn,path){
   // The reservation or an inbox read may have taken several seconds.
-  const here=()=>!document.hidden&&job.page===idlePage&&job.root===data.root&&
-    Date.now()<job.expires&&canNotifyHere();
-  if(!here())return false;
+  if(!stillOnPage(job))return false;
   try{
     const latest=await readIdle(path);
-    return here()&&latest.state==='idle'&&latest.turn===turn;
+    return stillOnPage(job)&&latest.state==='idle'&&latest.turn===turn;
   }catch{return false}
 }
 function beginWait(key,child){
@@ -728,7 +742,7 @@ function idleButton(key,label,deliver,child){
   const armed=idleWait?.key===key;
   const control=button('action',armed?'取消等待':label,()=>{
     if(armed){stopIdleWait();render();return}
-    if(idleWait||!canNotifyHere()||document.hidden||(busy&&syncing?.target!==data.root))return;
+    if(!canStartWait())return;
     const job=beginWait(key,child);
     if(key==='probe'&&data.probeTrace){
       job.id=crypto.randomUUID();
@@ -738,6 +752,7 @@ function idleButton(key,label,deliver,child){
     render();
     async function check(){
       if(idleWait!==job)return;
+      if(!panelVisible())return hideIdlePage();
       try{
         if(job.registration){
           const saved=await job.registration;
@@ -751,7 +766,7 @@ function idleButton(key,label,deliver,child){
         try{status=await readIdle()}
         catch(error){
           // Only retry read-only checks. A failed host message is never replayed.
-          if(!job.id||idleWait!==job||document.hidden||job.retries>=2||
+          if(!job.id||idleWait!==job||!panelVisible()||job.retries>=2||
              Date.now()+5000>=job.expires||!canNotifyHere())throw error;
           job.retries++;
           job.timer=setTimeout(check,5000);
@@ -759,7 +774,8 @@ function idleButton(key,label,deliver,child){
         }
         if(idleWait!==job)return;
         if(job.retries){job.retries=0;render()}
-        if(document.hidden||job.root!==data.root||!canNotifyHere())throw Error();
+        if(!panelVisible())return hideIdlePage();
+        if(job.root!==data.root||!canNotifyHere())throw Error();
         if(Date.now()>=job.expires){
           stopIdleWait('等待已超时，未发送。','unavailable');render();return;
         }
@@ -951,10 +967,9 @@ function canRecheck(receipt){
   return !receipt||receipt.state==='cancelled'||receipt.state==='expired';
 }
 async function checkRecovery(turn,job){
-  const {root,child,key,page}=job;
+  const {root,child,key}=job;
   const path='receipt/'+child,id=job.notice=crypto.randomUUID();
-  const here=()=>idleWait===job&&!document.hidden&&page===idlePage&&data.root===root&&
-    canNotifyHere()&&Date.now()<job.expires&&data.recoveryChecks?.[child]===key;
+  const here=()=>idleWait===job&&stillOnPage(job)&&data.recoveryChecks?.[child]===key;
   job.checking=true;
   render();
   let saved,outcome='cancelled';
@@ -1019,7 +1034,7 @@ function recoveryList(view,onlyChild){
       const locked=!canRecheck(receipt)&&!armed;
       const label=receipt?.state==='sending'?'正在通知…':receipt?.state==='unknown'?'等待确认':'已通知核查';
       const check=button('action',locked?label:'通知总管核查',()=>{
-        if(idleWait||!canNotifyHere()||document.hidden||(busy&&syncing?.target!==data.root))return;
+        if(!canStartWait())return;
         void checkRecovery(null,beginWait(key,id));
       });
       check.disabled=!!idleWait||locked;
@@ -1729,13 +1744,15 @@ const copyThread=copyRequest('复制原对话链接',()=>'codex://threads/'+enco
 copyThread.id='original';copyThread.className='row';copyThread.hidden=true;
 $('original').replaceWith(copyThread);
 $('refresh').append(icon('refresh'));$('refresh').onclick=()=>refresh();
+// A collapsed desktop sidebar may have a zero viewport but remain "visible".
+window.addEventListener('resize',()=>{if(!panelVisible())hideIdlePage()});
+window.addEventListener('pagehide',hideIdlePage);
 document.addEventListener('visibilitychange',()=>{
   clearTimeout(timer);
   stopChanges();
   if(document.hidden){
-    idlePage++;
     stopPolling();
-    if(idleWait){stopIdleWait('面板已隐藏，等待已取消。');render()}
+    hideIdlePage();
   }else refresh();
 });
 refresh();

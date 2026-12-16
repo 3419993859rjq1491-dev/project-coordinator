@@ -455,9 +455,13 @@ async function checkRecovery(page,ui,turn,readReceipts){
   await page.evaluate(()=>{window.problem=false});
   await ui.locator('#refresh').click();
   await hold(later);
+  // Narrowing the split view without collapsing it must keep the wait armed.
+  await page.setViewportSize({width:220,height:360});
+  await list.getByText('正在核对最新状态…').waitFor();
   assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
   await deliver();
   await control('已通知核查').waitFor();
+  await page.setViewportSize({width:865,height:750});
   assert.ok(await control('已通知核查').isDisabled());
   assert.equal(await later.count(),0);
   const {prompts,reads}=await page.evaluate(()=>{
@@ -489,6 +493,69 @@ async function checkRecovery(page,ui,turn,readReceipts){
   return message;
 }
 
+// Hosts can collapse the frame without changing the visibility of the document.
+// Return a delayed success only AFTER reopening, so a size check alone won't pass.
+async function checkCollapsedWaits(page,ui,writes){
+  const pane=page.locator('iframe'),frame=await (await pane.elementHandle()).contentFrame();
+  async function collapse(name,route,axis,wait){
+    await page.evaluate(({route,wait})=>{
+      const forward=window.forwardTool;
+      window.forwardTool=async params=>{
+        const result=await forward(params);
+        if(params.arguments.path.startsWith(route)&&(!wait||params.arguments.body?.wait===wait)){
+          window.forwardTool=forward;
+          await new Promise(resolve=>{window.heldCheck={resolve,body:result._meta.panel.body}});
+        }
+        return result;
+      };
+    },{route,wait});
+    await ui.getByRole('button',{name,exact:true}).click();
+    await page.waitForFunction(()=>!!window.heldCheck);
+    const original=await pane.evaluate((el,axis)=>el.style[axis],axis);
+    await frame.evaluate(()=>{
+      window.sawCollapse=false;
+      window.addEventListener('resize',()=>{window.sawCollapse=!innerWidth||!innerHeight},{once:true});
+    });
+    await pane.evaluate((el,axis)=>el.style[axis]='0px',axis);
+    await frame.waitForFunction(()=>!document.hidden&&window.sawCollapse,null,{polling:50});
+    await pane.evaluate((el,{axis,original})=>el.style[axis]=original,{axis,original});
+    await frame.waitForFunction(()=>innerWidth>0&&innerHeight>0);
+    return page.evaluate(()=>{
+      const {resolve,body}=window.heldCheck;
+      delete window.heldCheck;
+      resolve();
+      return body;
+    });
+  }
+  await collapse('空闲后核查','recheck/','width');
+  await ui.locator('#recoveryHistory').getByText('已取消，未发送').waitFor({state:'attached'});
+  assert.deepEqual(writes.at(-1).body,{id:writes.at(-2).body.id,state:'cancelled'});
+  const waiting=await collapse('空闲后测试','probe','height','start');
+  assert.equal(waiting.state,'waiting');
+  await ui.getByRole('button',{name:'空闲后测试'}).waitFor();
+  assert.deepEqual(writes.at(-1).body,{id:waiting.id,wait:'cancelled'});
+  // The ready write already succeeded and the pane dropped its wait controls.
+  // Reopening before the reply must cancel the pending probe, not send it.
+  const pending=await collapse('空闲后测试','probe','width','ready');
+  assert.equal(pending.state,'pending');
+  assert.notEqual(pending.id,waiting.id);
+  await ui.getByText('空闲条件已变化，测试未发送，可重新测试。',{exact:true}).waitFor();
+  assert.deepEqual(writes.at(-1).body,{id:pending.id,state:'cancelled'});
+  assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+  await ui.locator('#threadPicker').selectOption(second);
+  await ui.locator('#requestMode').click();
+  await ui.locator('#wake').uncheck();
+  await ui.locator('#draft').fill('收起后保留这条要求');
+  await ui.locator('#send:enabled').click();
+  await collapse('空闲后通知','idle/','width');
+  await ui.getByRole('button',{name:'重试通知'}).waitFor();
+  assert.equal(writes.at(-1).body.state,'failed');
+  assert.equal(writes.at(-1).body.attempt,writes.at(-2).body.attempt);
+  assert.equal(writes.filter(w=>w.path==='request/'+second).length,1);
+  assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
+  await ui.locator('#tasks').click();
+}
+
 // A fresh disposable backend lets us exercise immediate delivery without
 // clearing or retrying an already accepted idle notice in the original one.
 async function checkImmediateRecovery(page,ui,html,toolResult){
@@ -501,8 +568,11 @@ async function checkImmediateRecovery(page,ui,html,toolResult){
       return isolated.call('tools/call',params);
     });
     await page.reload();
-    await page.evaluate(()=>{window.forwardTool=window.immediateTool;window.denyNextNotice=true});
+    await page.evaluate(()=>{window.forwardTool=window.immediateTool});
     await page.evaluate(mount,{html,toolResult});
+    await checkCollapsedWaits(page,ui,writes);
+    const before=writes.length;
+    await page.evaluate(()=>{window.denyNextNotice=true});
     const list=ui.locator('#recoveryList');
     await list.getByRole('button',{name:'通知总管核查'}).click();
     await list.getByText(/核查通知的发送结果未知/).waitFor();
@@ -510,8 +580,8 @@ async function checkImmediateRecovery(page,ui,html,toolResult){
     await ui.locator('#project:enabled').waitFor();
     assert.equal(await list.getByRole('button',{name:'空闲后核查'}).count(),0);
     assert.ok(await list.getByRole('button',{name:'等待确认'}).isDisabled());
-    assert.equal(writes.length,2);
-    const [start,end]=writes;
+    assert.equal(writes.length-before,2);
+    const [start,end]=writes.slice(before);
     assert.equal(start.path,'receipt/'+first);
     assert.equal(start.body.state,'sending');
     assert.ok(!start.body.idleTurn);
