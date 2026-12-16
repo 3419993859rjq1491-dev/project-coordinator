@@ -134,10 +134,19 @@ def snapshot(root, selected=None, *, include_catalog=False):
         try:
             followups = recovery.current(root, threads, requests, board, git)
             checks = _recovery_checks(root, threads, followups)
-            receipts, last_receipt, receipt_history = wake.recovery_views(root, checks, include_history=True)
+        except _READ_ERRORS:
+            problem = "无法核对待恢复任务，请在主对话中检查巡检记录。"
+    if not historical:
+        try:
+            if problem:
+                # A dispatch failure cannot authorize a new check. Previously
+                # recorded notices are still readable without a group digest.
+                receipt_history = wake.recovery_history(root)
+            else:
+                receipts, last_receipt, receipt_history = wake.recovery_views(root, checks, include_history=True)
         except _READ_ERRORS:
             checks = {}
-            problem = "无法核对待恢复任务，请在主对话中检查巡检记录和通知回执。"
+            problem += "无法读取核查回执，请在主对话中核对。"
     for task in threads:
         task["pending"] = pending.get(task["id"], 0)
         note = notes.get(task["id"], {})

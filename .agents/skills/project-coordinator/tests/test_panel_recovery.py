@@ -462,9 +462,15 @@ class PanelRecovery(unittest.TestCase):
         self.assertEqual(panel.dispatch(current, bound=True)[0], 503)
 
     def test_recovery_stops_on_partial_data_without_hiding_other_records(self):
-        self.recovery_path()
+        path = self.recovery_path()
+        digest = path.split("/")[-1]
+        wake.begin_recovery(self.root, self.child, uid(), digest)
+        wake.begin_recovery(self.past, self.child, uid(), digest)
+        history = wake.recovery_history(self.root)
+        before = inbox._path().read_bytes()
         for source, name, label in ((overview.workspaces, "entries", "工作树记录"),
-                                    (team, "list_items", "团队任务池")):
+                                    (team, "list_items", "团队任务池"),
+                                    (overview.recovery, "current", "巡检")):
             with self.subTest(source=name), patch.object(source, name, side_effect=OSError("private")):
                 data = overview.snapshot(self.root)
                 self.assertEqual(data["threads"][0]["pending"], 1)
@@ -472,6 +478,28 @@ class PanelRecovery(unittest.TestCase):
                 self.assertNotIn("private", data["recoveryProblem"])
                 self.assertFalse(data["recoveryChecks"])
                 self.assertFalse(data["recovery"])
+                self.assertFalse(data["recoveryReceipts"])
+                self.assertIsNone(data["lastRecoveryReceipt"])
+                self.assertEqual(data["recoveryHistory"], history)
+                self.assertEqual(overview.snapshot(self.root, self.past)["recoveryHistory"], [])
+                self.assertEqual(overview.Panel(self.root).dispatch(path, bound=True)[0], 503)
+                self.assertEqual(inbox._path().read_bytes(), before)
+
+    def test_unreadable_receipts_do_not_enable_recovery_or_mask_dispatch_failure(self):
+        self.recovery_path()
+        with patch.object(wake, "recovery_views", side_effect=OSError("private")):
+            data = overview.snapshot(self.root)
+            self.assertIn("回执", data["recoveryProblem"])
+            self.assertFalse(data["recoveryChecks"])
+            self.assertEqual(data["recoveryHistory"], [])
+        with patch.object(team, "list_items", side_effect=OSError("private")), \
+                patch.object(wake, "recovery_history", side_effect=OSError("private")):
+            data = overview.snapshot(self.root)
+            self.assertIn("团队任务池", data["recoveryProblem"])
+            self.assertIn("回执", data["recoveryProblem"])
+            self.assertNotIn("private", data["recoveryProblem"])
+            self.assertFalse(data["recoveryChecks"])
+            self.assertEqual(data["recoveryHistory"], [])
 
     def test_snapshot_tracks_receipts_completed_during_native_scan(self):
         self.recovery_path()
