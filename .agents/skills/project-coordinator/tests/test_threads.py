@@ -268,6 +268,19 @@ class NativeProbeTests(unittest.TestCase):
     def recovered(self):
         return threads.recovery_started_turn(self.root, "1", self.child, self.notice_id)
 
+    def test_recovery_evidence_uses_one_read_and_retains_only_adjacent_turn_metadata(self):
+        message = dict(self.message, text=self.recovery)
+        self.set_turns(self.part(message=message))
+        args = self.root, "1", self.child, self.notice_id
+        self.assertEqual(threads.recovery_turn_evidence(*args),
+                         dict(turnId="2", previousCompletedAt=102, startedAt=102))
+        self.call.assert_called_once()
+        self.assertIs(self.recovered(), True)
+        self.assertIsNone(threads.recovery_turn_evidence(*args[:-1], str(uuid4())))
+        self.call.return_value["data"][0]["startedAt"] = 101
+        self.assertIsNone(threads.recovery_turn_evidence(*args))
+        self.assertIs(self.recovered(), False)
+
     def test_recovery_requires_the_exact_numbered_app_message(self):
         self.assertEqual(threads.recovery_message(self.root, self.child, self.notice_id), self.recovery)
         message = dict(self.message, text=self.recovery)

@@ -127,12 +127,32 @@ def views(root, child):
     return _read(_queued, root, child) or {}
 
 
+def _turn_evidence(prior, row):
+    """Allow only canonical IDs and displayable times, including same-second starts."""
+    if row is None:
+        return None
+    try:
+        turn = inbox._identifier(row["turnId"])
+        ended, started = row["previousCompletedAt"], row["startedAt"]
+    except (IndexError, KeyError, TypeError, ValueError):
+        # Older receipts lack these columns. Never reconstruct their details.
+        return None
+    if (turn == prior or type(ended) is not int or type(started) is not int
+            or not 0 < ended <= started <= 8_640_000_000_000):  # JS Date limit, in seconds
+        return None
+    return {"turnId": turn, "previousCompletedAt": ended, "startedAt": started}
+
+
 def _receipt(row, now):
     data = {k: row[k] for k in ("threadId", "id", "digest", "created", "state", "confirmed")}
     if row["idleTurn"]:
         data.update(idleTurn=row["idleTurn"], newTurn=bool(row["observed"]))
         if row["issue"]:
             data["turnIssue"] = row["issue"]
+        elif data["state"] == "confirmed" and data["newTurn"]:
+            proof = _turn_evidence(data["idleTurn"], row)
+            if proof:
+                data["turnEvidence"] = proof
     if data["state"] not in ("confirmed", "cancelled") and now - data["created"] >= _RECEIPT_TTL:
         data["state"] = "expired"
     return data
@@ -253,12 +273,13 @@ def confirm_recovery(root, child, notice_id):
     _require_receipt(pending, notice_id)
     if pending["state"] == "confirmed":
         return pending
-    observed, issue = False, None
+    proof, issue = None, None
     # A native read may be slow. Revalidate the same attempt under the write lock.
     if pending.get("idleTurn"):
         try:
-            observed = threads.recovery_started_turn(root, pending["idleTurn"], child, notice_id)
-            if not observed:
+            matched = threads.recovery_turn_evidence(root, pending["idleTurn"], child, notice_id)
+            proof = _turn_evidence(pending["idleTurn"], matched)
+            if not proof:
                 issue = "no_match"
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             issue = "read_error"
@@ -266,8 +287,15 @@ def confirm_recovery(root, child, notice_id):
         current = _last_receipt(db, root, child)
         _require_receipt(current, notice_id)
         if current["state"] != "confirmed":
+            if proof:
+                _column(db, "recovery_notices", "turnId", "TEXT")
+                _column(db, "recovery_notices", "previousCompletedAt", "INTEGER")
+                _column(db, "recovery_notices", "startedAt", "INTEGER")
+                db.execute("""UPDATE recovery_notices SET turnId=?, previousCompletedAt=?, startedAt=?
+                    WHERE root=? AND id=?""", (proof["turnId"], proof["previousCompletedAt"],
+                                               proof["startedAt"], root, notice_id))
             db.execute("""UPDATE recovery_notices SET state='confirmed', confirmed=?, observed=?, issue=?
-                WHERE root=? AND id=?""", (int(time.time()), int(observed), issue, root, notice_id))
+                WHERE root=? AND id=?""", (int(time.time()), int(proof is not None), issue, root, notice_id))
         return _last_receipt(db, root, child)
 
 

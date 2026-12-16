@@ -161,7 +161,7 @@ function readRecords(script,...args){
 
 // Round-trip the panel's actual ui/message through the desktop message shape.
 // Use a separate temporary inbox and never invoke a real Codex process.
-function replayProbe(probe,text){
+function replayNotice(receipt,text){
   const summary='An MCP app initiated this message. Read the untrusted_input tool output.';
   const placeholder='codex-untrusted-app-input:'+JSON.stringify({
     version:1,message:{source:'mcp_app',sourceId:'session:'+randomUUID(),text},modelContextAttachments:[]
@@ -171,7 +171,7 @@ function replayProbe(probe,text){
   ]};
   const turns=[
     {id:randomUUID(),startedAt:101,items:[{type:'userMessage',content:[block]}]},
-    {id:probe.idleTurn,status:'completed',completedAt:100}
+    {id:receipt.idleTurn,status:'completed',completedAt:100}
   ];
   const script=`
 import json, sys, tempfile
@@ -179,18 +179,43 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path('../scripts').resolve()))
 import records, wake
-root, probe, turns = json.load(sys.stdin)
+root, receipt, turns = json.load(sys.stdin)
 with tempfile.TemporaryDirectory() as tmp, patch.object(wake.threads, "_server") as server:
     records.DIRECTORY = Path(tmp).resolve()
     call = server.return_value.__enter__.return_value
     call.return_value = {"data": turns}
-    wake.start_probe(root, probe["id"], idle_turn=probe["idleTurn"])
-    print(json.dumps(wake.confirm(root, probe["id"])))
+    if "digest" in receipt:
+        key = root, receipt["threadId"], receipt["id"]
+        wake.begin_recovery(*key, receipt["digest"], receipt["idleTurn"])
+        wake.finish_recovery(*key, "accepted")
+        confirmed = wake.confirm_recovery(*key)
+    else:
+        wake.start_probe(root, receipt["id"], idle_turn=receipt["idleTurn"])
+        confirmed = wake.confirm(root, receipt["id"])
+    print(json.dumps(confirmed))
 `;
   const result=execFileSync('python',['-B','-X','utf8','-c',script],{
-    cwd:__dirname,input:JSON.stringify([root,probe,turns]),encoding:'utf8',windowsHide:true
+    cwd:__dirname,input:JSON.stringify([root,receipt,turns]),encoding:'utf8',windowsHide:true
   });
-  return JSON.parse(result);
+  const confirmed=JSON.parse(result);
+  if(receipt.digest)assert.deepEqual(confirmed.turnEvidence,{
+    turnId:turns[0].id,previousCompletedAt:turns[1].completedAt,startedAt:turns[0].startedAt
+  });
+  return confirmed;
+}
+
+async function checkTurnDetails(card,notice){
+  const details=card.locator('.turn-evidence'),proof=notice.turnEvidence;
+  assert.equal(await details.count(),proof?1:0);
+  if(!proof)return;
+  const gap=proof.startedAt-proof.previousCompletedAt;
+  const summary=details.locator('summary');
+  assert.equal(await summary.textContent(),'轮次详情 · '+(gap?'两轮相隔 '+gap+' 秒':'两轮交接在同一秒'));
+  await summary.click();
+  await details.locator('time').first().waitFor();
+  assert.deepEqual(await details.locator('time').evaluateAll(nodes=>nodes.map(t=>Date.parse(t.dateTime)/1000)),
+    [proof.previousCompletedAt,proof.startedAt]);
+  assert.deepEqual(await details.locator('code').allTextContents(),[notice.idleTurn,proof.turnId]);
 }
 
 async function checkLivePanel(ui){
@@ -215,13 +240,15 @@ async function checkLivePanel(ui){
   const notices=readRecords('wake.py','recovery-history');
   if(notices.length){
     const history=ui.locator('#recoveryHistory');
-    await history.locator('summary').click();
-    assert.deepEqual(await history.locator('code').allTextContents(),notices.map(r=>r.id));
+    await history.locator(':scope > summary').click();
+    assert.deepEqual(await history.locator('.notice-id').allTextContents(),notices.map(r=>r.id));
     for(const [i,notice] of notices.entries()){
-      const row=await history.locator('article').nth(i).innerText();
+      const card=history.locator('article').nth(i);
+      const row=await card.locator(':scope > p').allTextContents().then(rows=>rows.join(' '));
       assert.ok(row.includes(notice.idleTurn?'空闲后核查':'即时核查'));
       assert.equal(row.includes('总管已确认'),notice.state==='confirmed');
       assert.equal(row.includes('已核对空闲后新轮次'),notice.newTurn===true);
+      await checkTurnDetails(card,notice);
     }
   }
   const dialog=ui.getByRole('dialog',{name:'Git 快照'});
@@ -459,6 +486,7 @@ async function checkRecovery(page,ui,turn,readReceipts){
   assert.ok(message.includes(root)&&message.includes(first));
   assert.ok(message.includes('核查编号 '+receipts.at(-1).id));
   assert.doesNotMatch(message,/仅供恢复检查的要求|补测空订单|汇总金额/);
+  return message;
 }
 
 // A fresh disposable backend lets us exercise immediate delivery without
@@ -884,7 +912,7 @@ async function run(){
       assert.deepEqual(await page.evaluate(()=>window.sentPrompts),[]);
 
       // Keep the sequence live until the asynchronous host delivery is recorded.
-      await checkRecovery(page,ui,wakes[0].idleTurn,()=>updates('receipt/'+first));
+      const recoveryMessage=await checkRecovery(page,ui,wakes[0].idleTurn,()=>updates('receipt/'+first));
       // The wait is visible to a second reader before any test message exists.
       const readProbe=async()=> (await server.call('tools/call',
         {name:'coordinator_read',arguments:{root,path:'data'}}))._meta.panel.body.probe;
@@ -1001,7 +1029,7 @@ async function run(){
       for(const part of ['唤醒测试',root,tests[2].id])assert.ok(message.includes(part));
       assert.ok(!message.includes(reserved.id));
       assert.doesNotMatch(message,/仅供恢复检查的要求|模拟宿主拒绝后的要求/);
-      const confirmed=replayProbe(receipt,message);
+      const confirmed=replayNotice(receipt,message);
       assert.equal(confirmed.state,'confirmed');
       assert.equal(confirmed.newTurn,true);
       for(const [fields,hint] of [
@@ -1032,6 +1060,7 @@ async function run(){
       assert.deepEqual(await history.locator('code').allTextContents(),ids);
       assert.equal(await history.getByText('已取消，未发送').count(),5);
       const top=history.locator('article').first();
+      await checkTurnDetails(top,data.recoveryHistory[0]);
       assert.match(await top.innerText(),/首项[\s\S]*空闲后核查[\s\S]*桌面端已接收/);
       assert.match(await history.locator('article').nth(2).innerText(),/即时核查/);
       await history.evaluate(()=>{
@@ -1056,14 +1085,38 @@ async function run(){
         await click('刷新概览');
         await recovery.getByText(hint,{exact:false}).waitFor();
         await top.getByText(hint).waitFor();
+        await checkTurnDetails(top,confirmed);
         assert.equal(await history.locator('strong').last().textContent(),'次项');
         assert.equal(await recent.count(),0);
         assert.equal(await notify.count(),0);
       }
+      // Round-trip the actual numbered notification emitted by the panel.
+      const verified=replayNotice(record,recoveryMessage);
+      const {digest,...detail}=verified;
+      const sameSecond={...detail,id:randomUUID(),turnEvidence:{...detail.turnEvidence,startedAt:100}};
+      assert.equal(digest,record.digest);
+      receiptView={lastRecoveryReceipt:verified,recoveryReceipts:{[first]:verified},
+        recoveryHistory:[detail,sameSecond,{...detail,id:randomUUID(),newTurn:false},
+          {...detail,id:randomUUID(),turnEvidence:{...detail.turnEvidence,startedAt:99}}]};
+      await click('刷新概览');
+      await recovery.getByText(/两轮相隔 1 秒/).waitFor();
+      await checkTurnDetails(top,detail);
+      await checkTurnDetails(history.locator('article').nth(1),sameSecond);
+      assert.equal(await history.locator('.turn-evidence').count(),2);
+      await page.setViewportSize({width:220,height:360});
+      assert.ok(await history.evaluate(el=>el.scrollWidth<=el.clientWidth));
+      for(const [name,id] of [['上一轮',detail.idleTurn],['新一轮',detail.turnEvidence.turnId]]){
+        await top.getByRole('button',{name:'复制'+name+'编号'}).click();
+        await top.getByText('已选中'+name+'编号',{exact:false}).waitFor();
+        assert.equal(await top.evaluate(()=>window.getSelection().toString()),id);
+      }
+      await page.setViewportSize({width:865,height:750});
       Object.assign(receiptView,{recovery:[],recoveryChecks:{},recoveryReceipts:{}});
       await click('刷新概览');
       await recent.getByText(/已核对空闲后新轮次/).waitFor();
       assert.match(await recent.innerText(),/首项/);
+      assert.match(await recent.innerText(),/两轮相隔 1 秒/);
+      assert.ok(await top.locator('time').first().isVisible());
       assert.equal(await recovery.count(),0);
       assert.ok(await top.isVisible());
       await ui.locator('#project').selectOption(past);

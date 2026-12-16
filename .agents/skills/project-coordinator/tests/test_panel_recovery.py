@@ -257,6 +257,7 @@ class PanelRecovery(unittest.TestCase):
         self.assertEqual(panel.dispatch(route, reserve, writing=True)[0], 403)
         self.assertEqual(panel.dispatch(route, bound=True)[0], 404)
         for invalid in (dict(reserve, text="untrusted"), dict(reserve, id=123),
+                        dict(reserve, turnEvidence=dict(turnId=uid(), previousCompletedAt=1, startedAt=2)),
                         dict(id=notice, state="confirmed"), dict(reserve, digest="bad"),
                         dict(id=notice, state="accepted", idleTurn=uid())):
             self.assertEqual(write(invalid)[0], 400)
@@ -349,13 +350,25 @@ class PanelRecovery(unittest.TestCase):
         element = dict(byteRange=dict(start=0, end=len(text.encode())),
                        placeholder="codex-untrusted-app-input:" + json.dumps(payload))
         item = dict(type="userMessage", content=[dict(type="text", text=text, text_elements=[element])])
+        current = uid()
         with patch.object(wake.threads, "_server") as server:
-            server.return_value.__enter__.return_value.return_value = {"data": [
-                dict(id=uid(), startedAt=103, items=[item]),
+            call = server.return_value.__enter__.return_value
+            call.return_value = {"data": [
+                dict(id=current, startedAt=103, items=[item]),
                 dict(id=prior, status="completed", startedAt=91, completedAt=99)]}
             confirmed = wake.confirm_recovery(self.root, self.child, notice)
+            call.assert_called_once()
         self.assertTrue(confirmed["newTurn"])
-        self.assertEqual(overview.snapshot(self.root)["lastRecoveryReceipt"], confirmed)
+        proof = dict(turnId=current, previousCompletedAt=99, startedAt=103)
+        self.assertEqual(confirmed["turnEvidence"], proof)
+        data = overview.snapshot(self.root)
+        self.assertEqual(data["lastRecoveryReceipt"], confirmed)
+        self.assertEqual(data["recoveryReceipts"][self.child], confirmed)
+        self.assertEqual(data["recoveryHistory"][0]["turnEvidence"], proof)
+        self.assertEqual(data["recoveryHistory"][0]["idleTurn"], prior)
+        raw = inbox._path().read_bytes()
+        for private in (text, saved["message"], payload["message"]["sourceId"], element["placeholder"]):
+            self.assertNotIn(private.encode(), raw)
         self.assertEqual(inbox.list_items(self.root)[0]["state"], "received")
 
     def test_recheck_bound_to_current_panel_and_strictly_read_only(self):

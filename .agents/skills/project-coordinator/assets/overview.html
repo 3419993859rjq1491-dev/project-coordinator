@@ -97,6 +97,10 @@ main:not(:has(#tasks[aria-pressed=true])) #taskTools{display:none}
 #recoveryHistory code{font:11.5px/1.5 Consolas,monospace;user-select:all}
 #recoveryHistory .icon{width:26px;height:26px}
 #recoveryHistory .verified{color:var(--green)}
+#recoveryHistory .turn-evidence{margin-top:4px;padding-left:9px;border-left:2px solid var(--line)}
+#recoveryHistory .turn-evidence summary{color:var(--blue)}
+#recoveryHistory .turn-evidence time{font-variant-numeric:tabular-nums;color:var(--fg)}
+#recoveryHistory .turn-evidence .row+p{margin-top:5px}
 #teamBoard h2{margin:0 0 5px;font-weight:600}
 .team-item{padding:9px 0;border-bottom:1px solid var(--line);font-size:13px}
 .team-item .row{align-items:baseline;justify-content:space-between}
@@ -389,6 +393,13 @@ new ResizeObserver(()=>{
 }).observe(content);
 function stopPolling(){clearTimeout(chatTimer);chatRequest?.abort();chatRequest=null}
 const folded=new Set();
+function savedDetails(key,summary,cls='sub'){
+  const box=elem('details',cls);
+  box.open=folded.has(key);
+  box.ontoggle=()=>{if(box.isConnected)box.open?folded.add(key):folded.delete(key)};
+  box.append(elem('summary','',summary));
+  return box;
+}
 function current(){return data?.threads.find(t=>t.id===selected)}
 function select(id,page='tasks'){
   leaveIdlePage();
@@ -510,10 +521,7 @@ function teamBoard(view){
     person(job.reviewer,'验收');
     row.append(peopleLine);
     if(job.round){
-      const details=elem('details','sub'),key='review-'+job.key;
-      details.open=folded.has(key);
-      details.ontoggle=()=>{if(details.isConnected)details.open?folded.add(key):folded.delete(key)};
-      details.append(elem('summary','','第 '+job.round+' 轮 · 查看结果'));
+      const details=savedDetails('review-'+job.key,'第 '+job.round+' 轮 · 查看结果');
       if(job.result)details.append(elem('p','','提交 · '+job.result));
       if(job.feedback)details.append(elem('p','',(job.state==='review'?'上轮反馈 · ':'验收 · ')+job.feedback));
       row.append(details);
@@ -881,26 +889,49 @@ function recoveryHint(receipt){
     expired:'核查确认已超时，请先查看主对话再决定是否重试。'
   })[receipt.state]||'核查通知的发送结果未知，请先查看主对话，勿重复发送。';
 }
+function turnGap(receipt){
+  const evidence=receipt.turnEvidence;
+  if(receipt.state!=='confirmed'||receipt.newTurn!==true||receipt.turnIssue||!evidence)return '';
+  const {turnId,previousCompletedAt:end,startedAt:start}=evidence;
+  const validId=id=>typeof id==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
+  if(!validId(receipt.idleTurn)||!validId(turnId)||turnId===receipt.idleTurn||
+     !Number.isSafeInteger(end)||!Number.isSafeInteger(start)||end<=0||start<end||start>8640000000000)return '';
+  return start===end?'两轮交接在同一秒':'两轮相隔 '+(start-end)+' 秒';
+}
 function recoveryStatus(receipt){
-  const status=elem('p','sub',recoveryHint(receipt)+' · '+when(receipt.confirmed||receipt.created));
+  const parts=[recoveryHint(receipt),turnGap(receipt),when(receipt.confirmed||receipt.created)];
+  const status=elem('p','sub',parts.filter(Boolean).join(' · '));
   status.setAttribute('role','status');
   return status;
+}
+function turnDetails(receipt,gap,result){
+  const proof=receipt.turnEvidence;
+  const details=savedDetails('turn-'+receipt.id,'轮次详情 · '+gap,'turn-evidence');
+  for(const [turn,action,id,seconds] of [['上一轮','结束',receipt.idleTurn,proof.previousCompletedAt],
+                                        ['新一轮','启动',proof.turnId,proof.startedAt]]){
+    const date=new Date(seconds*1000),heading=elem('p','',turn+action+' · ');
+    const time=elem('time','',date.toLocaleString('zh-CN',{hour12:false}));
+    time.dateTime=date.toISOString();
+    heading.append(time);
+    const row=elem('div','row'),code=elem('code','',id);
+    const field=turn+'编号';
+    row.append(code,copyCode(code,field,result,'复制'+field));
+    details.append(heading,row);
+  }
+  return details;
 }
 function recoveryHistory(view){
   const records=data.recoveryHistory;
   if(data.historical||data.root!==data.active||!Array.isArray(records)||!records.length)return;
-  const box=elem('details','sub'),key='recoveryHistory';
-  box.id=key;
-  box.open=folded.has(key);
-  box.ontoggle=()=>{if(box.isConnected)box.open?folded.add(key):folded.delete(key)};
-  box.append(elem('summary','','核查历史 · 最近 '+records.length+' 条'));
+  const box=savedDetails('recoveryHistory','核查历史 · 最近 '+records.length+' 条');
+  box.id='recoveryHistory';
   const names=new Map(data.threads.map(t=>[t.id,t.title]));
   const time=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',
     minute:'2-digit',second:'2-digit',hour12:false});
   const labels={sending:'已登记，发送结果待核对',accepted:'桌面端已接收',unknown:'发送结果未知',
     cancelled:'已取消，未发送',expired:'确认超时'};
   for(const r of records){
-    const card=elem('article'),line=elem('div','row'),code=elem('code','',r.id);
+    const card=elem('article'),line=elem('div','row'),code=elem('code','notice-id',r.id);
     const name=names.get(r.threadId)||'未关联的子任务';
     const confirmed=r.state==='confirmed';
     const result=elem('p');
@@ -908,7 +939,10 @@ function recoveryHistory(view){
     line.append(code,copyCode(code,'核查编号',result,'复制核查编号'));
     card.append(elem('strong','',name),elem('p','',(r.idleTurn?'空闲后核查':'即时核查')+' · '+time.format(r.created*1000)),
       elem('p',confirmed?'verified':'',confirmed?recoveryHint(r):labels[r.state]||'发送结果未知'),
-      line,result);
+      line);
+    const gap=turnGap(r);
+    if(gap)card.append(turnDetails(r,gap,result));
+    card.append(result);
     box.append(card);
   }
   view.append(box);

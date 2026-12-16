@@ -197,35 +197,37 @@ def _matches_notice(part, body, legacy_text):
             and message["text"] == body)
 
 
-def _notice_started_turn(root, prior, body, *, legacy_text=()):
-    """Check the adjacent turn's opening item without exposing chat text."""
+def _notice_turn_evidence(root, prior, body, *, legacy_text=()):
+    """Return only the matched turn ID and timestamps from the same native read."""
     with _server() as call:
         turns = call("thread/turns/list", {
             "threadId": root, "limit": 2, "sortDirection": "desc", "itemsView": "full",
         })["data"]
     if not isinstance(turns, list) or len(turns) != 2 or not all(isinstance(t, dict) for t in turns):
-        return False
+        return None
     current, previous = turns
     ended = _completed_at(previous)
     started = current.get("startedAt")
     if (previous.get("id") != prior or not ended or type(started) is not int or started < ended
             or not isinstance(current.get("id"), str) or not current["id"]
             or current["id"] == prior or any(t.get("threadId", root) != root for t in turns)):
-        return False
+        return None
     # A user can steer an already running turn. Only its opening message and
     # opening text block can establish that this notice initiated the turn.
     items = current.get("items")
     if (not isinstance(items, list) or not items or not isinstance(items[0], dict)
             or items[0].get("type") != "userMessage"):
-        return False
+        return None
     parts = items[0].get("content")
-    return isinstance(parts, list) and len(parts) == 1 and _matches_notice(parts[0], body, legacy_text)
+    if not isinstance(parts, list) or len(parts) != 1 or not _matches_notice(parts[0], body, legacy_text):
+        return None
+    return {"turnId": current["id"], "previousCompletedAt": ended, "startedAt": started}
 
 
 def probe_started_turn(root, prior, probe_id):
     marker = f"项目总管唤醒测试（主对话 {root}，测试编号 {probe_id}）"
     body = marker + "。请核对本主对话的有效测试并确认收到。只回执，不领取或执行任何任务。"
-    return _notice_started_turn(root, prior, body, legacy_text=(marker, marker + "。", body))
+    return _notice_turn_evidence(root, prior, body, legacy_text=(marker, marker + "。", body)) is not None
 
 
 def recovery_message(root, child, notice_id):
@@ -233,10 +235,14 @@ def recovery_message(root, child, notice_id):
             "请先确认最新状态和已有成果，仅在原委托内续办仍未完成的部分。保留原领取权，不恢复已暂停的工作。")
 
 
-def recovery_started_turn(root, prior, child, notice_id):
+def recovery_turn_evidence(root, prior, child, notice_id):
     if not isinstance(prior, str) or not prior.strip():
-        return False
-    return _notice_started_turn(root, prior, recovery_message(root, child, notice_id))
+        return None
+    return _notice_turn_evidence(root, prior, recovery_message(root, child, notice_id))
+
+
+def recovery_started_turn(root, prior, child, notice_id):
+    return recovery_turn_evidence(root, prior, child, notice_id) is not None
 
 
 def _summary(call, row, info):

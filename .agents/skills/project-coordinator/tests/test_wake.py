@@ -354,7 +354,7 @@ class WakeTests(unittest.TestCase):
     def test_recovery_history_includes_expiry_and_idle_evidence_without_rechecking(self):
         keys = [(self.root, self.child, uid()) for _ in range(3)]
         wake.begin_recovery(*keys[0], "1" * 64, self.turn)
-        with patch.object(wake.threads, "recovery_started_turn", return_value=False):
+        with patch.object(wake.threads, "recovery_turn_evidence", return_value=None):
             confirmed = wake.confirm_recovery(*keys[0])
         wake.begin_recovery(*keys[1], "2" * 64)
         wake.finish_recovery(*keys[1], "cancelled")
@@ -409,17 +409,22 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(wake.recovery_status(self.root), retry)
 
     def test_recovery_confirm_is_idempotent_and_late_host_reply_does_not_downgrade(self):
-        for i, condition in enumerate((True, False, RuntimeError("secret"))):
+        proof = dict(turnId=uid(), previousCompletedAt=123, startedAt=123)
+        for i, condition in enumerate((proof, None, RuntimeError("secret"))):
             key = self.root, self.child, uid()
             wake.begin_recovery(*key, str(i) * 64, self.turn)
             if i:
                 wake.finish_recovery(*key, "accepted")
-            with patch.object(wake.threads, "recovery_started_turn", side_effect=[condition]) as read:
+            with patch.object(wake.threads, "recovery_turn_evidence", side_effect=[condition]) as read:
                 result = self.cli(self.root, "confirm-recovery", *key[1:])
                 self.assertEqual(result, wake.confirm_recovery(*key))
                 read.assert_called_once_with(self.root, self.turn, *key[1:])
             self.assertEqual(result["state"], "confirmed")
-            self.assertIs(result["newTurn"], condition is True)
+            self.assertIs(result["newTurn"], condition is proof)
+            if condition is proof:
+                self.assertEqual(result["turnEvidence"], proof)
+            else:
+                self.assertNotIn("turnEvidence", result)
             self.assertEqual(result.get("turnIssue"), (None, "no_match", "read_error")[i])
             self.assertEqual(wake.finish_recovery(*key, "unknown"), result)
             self.assertNotIn(b"secret", inbox._path().read_bytes())
@@ -429,7 +434,63 @@ class WakeTests(unittest.TestCase):
             wake.begin_recovery(*self.key, "2" * 64)
         wake.begin_recovery(*self.key, "3" * 64)
         with patch.object(wake.threads, "_server", side_effect=AssertionError):
-            self.assertNotIn("newTurn", wake.confirm_recovery(*self.key))
+            immediate = wake.confirm_recovery(*self.key)
+            self.assertNotIn("newTurn", immediate)
+            self.assertNotIn("turnEvidence", immediate)
+            self.assertEqual(self.cli(self.root, "recovery-history")[-1]["turnEvidence"], proof)
+
+    def test_old_recovery_receipt_is_read_only_and_never_backfilled(self):
+        with inbox._write(create=True) as db:
+            db.execute("""CREATE TABLE recovery_notices (
+                root TEXT NOT NULL, threadId TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL,
+                created INTEGER NOT NULL, state TEXT NOT NULL, idleTurn TEXT, confirmed INTEGER,
+                observed INTEGER, issue TEXT, PRIMARY KEY(root, id))""")
+            db.execute("""INSERT INTO recovery_notices VALUES(?,?,?,?,?,'confirmed',?,?,1,NULL)""",
+                       (*self.key, "a"*64, self.now, self.turn, self.now))
+        before = inbox._path().read_bytes()
+        with patch.object(wake.threads, "_server", side_effect=AssertionError):
+            old = self.cli(self.root, "recovery-status")
+            self.assertIs(old["newTurn"], True)
+            self.assertNotIn("turnEvidence", old)
+            self.assertEqual(wake.confirm_recovery(*self.key), old)
+            self.assertNotIn("turnEvidence", self.cli(self.root, "recovery-history")[0])
+        self.assertEqual(inbox._path().read_bytes(), before)
+        fresh = self.root, uid(), uid()
+        wake.begin_recovery(*fresh, "b"*64, self.turn)
+        proof = dict(turnId=uid(), previousCompletedAt=100, startedAt=101)
+        with patch.object(wake.threads, "recovery_turn_evidence", return_value=proof):
+            self.assertEqual(wake.confirm_recovery(*fresh)["turnEvidence"], proof)
+        self.assertEqual(wake.recovery_status(self.root, self.child), old)
+        self.assertEqual(self.cli(self.root, "recovery-history", fresh[1])[0]["turnEvidence"], proof)
+        self.assertNotIn("turnEvidence", self.cli(self.root, "recovery-history", self.child)[0])
+
+    def test_recovery_confirm_race_writes_one_consistent_turn_proof(self):
+        wake.begin_recovery(*self.key, "d"*64, self.turn)
+        barrier = Barrier(4)
+        proofs = [dict(turnId=uid(), previousCompletedAt=100+i, startedAt=101+i) for i in range(4)]
+        def observe(*args):
+            return proofs[barrier.wait(timeout=5)]
+        with patch.object(wake.threads, "recovery_turn_evidence", side_effect=observe):
+            with ThreadPoolExecutor(4) as pool:
+                results = list(pool.map(lambda _: wake.confirm_recovery(*self.key), proofs))
+        saved = wake.recovery_status(self.root)
+        self.assertEqual(results, [saved]*4)
+        self.assertIn(saved["turnEvidence"], proofs)
+        self.assertEqual(wake.recovery_history(self.root)[0]["turnEvidence"], saved["turnEvidence"])
+
+    def test_invalid_or_incomplete_turn_metadata_is_never_persisted_as_proof(self):
+        proof = dict(turnId=uid(), previousCompletedAt=100, startedAt=101)
+        for i, bad in enumerate((dict(proof, turnId="session:secret"), dict(proof, turnId=self.turn),
+                                 dict(proof, startedAt=99), dict(proof, startedAt=2**65),
+                                 dict(proof, previousCompletedAt=True), dict(turnId=uid()))):
+            key = self.root, self.child, uid()
+            wake.begin_recovery(*key, str(i)*64, self.turn)
+            with patch.object(wake.threads, "recovery_turn_evidence", return_value=bad):
+                saved = wake.confirm_recovery(*key)
+            self.assertEqual(saved["state"], "confirmed")
+            self.assertIs(saved["newTurn"], False)
+            self.assertNotIn("turnEvidence", saved)
+        self.assertNotIn(b"session:secret", inbox._path().read_bytes())
 
     def test_recovery_cancel_and_replacement_during_native_read(self):
         digest = "a" * 64
@@ -437,11 +498,12 @@ class WakeTests(unittest.TestCase):
         def replace(*args):
             self.assertEqual(wake.finish_recovery(*self.key, "cancelled")["state"], "cancelled")
             wake.begin_recovery(self.root, self.child, uid(), digest)
-            return True
-        with patch.object(wake.threads, "recovery_started_turn", side_effect=replace):
+            return dict(turnId=uid(), previousCompletedAt=100, startedAt=101)
+        with patch.object(wake.threads, "recovery_turn_evidence", side_effect=replace):
             with self.assertRaises(inbox.Conflict):
                 wake.confirm_recovery(*self.key)
         self.assertEqual(wake.recovery_status(self.root)["state"], "sending")
+        self.assertTrue(all("turnEvidence" not in item for item in wake.recovery_history(self.root)))
 
     def test_idle_probe_only_asserts_startup_for_matching_initial_message(self):
         for condition, issue in ((True, None), (False, "no_match"), (RuntimeError("offline"), "read_error")):
