@@ -322,6 +322,62 @@ class WakeTests(unittest.TestCase):
             with self.assertRaises(inbox.Conflict):
                 wake.confirm_recovery(*key)
 
+    def test_recovery_history_read_only_before_first_notice(self):
+        self.assertEqual(self.cli(self.root, "recovery-history"), [])
+        self.assertFalse(self.folder.exists())
+        for invalid in (self.root, "bad"):
+            with self.assertRaises(SystemExit):
+                self.cli(self.root, "recovery-history", invalid)
+        self.submit()
+        before = inbox._path().read_bytes()
+        self.assertEqual(self.cli(self.root, "recovery-history", self.child), [])
+        self.assertEqual(inbox._path().read_bytes(), before)
+
+    def test_recovery_history_filters_before_limiting_same_second_attempts(self):
+        other, foreign = uid(), uid()
+        notices = [uid() for _ in range(24)]
+        for i, notice in enumerate(notices):
+            wake.begin_recovery(self.root, self.child, notice, f"{i:064x}")
+        latest = wake.begin_recovery(self.root, other, uid(), "f" * 64)
+        wake.begin_recovery(foreign, self.child, uid(), "f" * 64)
+        before = inbox._path().read_bytes()
+        rows = self.cli(self.root, "recovery-history")
+        newest = notices[::-1]
+        self.assertEqual([r["id"] for r in rows], [latest["id"], *newest[:19]])
+        self.assertEqual([r["id"] for r in self.cli(self.root, "recovery-history", self.child)],
+                         newest[:20])
+        self.assertEqual(self.cli(self.root, "recovery-history", uid()), [])
+        for row in rows:
+            self.assertEqual(set(row), {"threadId", "id", "created", "state", "confirmed"})
+        self.assertEqual(inbox._path().read_bytes(), before)
+
+    def test_recovery_history_includes_expiry_and_idle_evidence_without_rechecking(self):
+        keys = [(self.root, self.child, uid()) for _ in range(3)]
+        wake.begin_recovery(*keys[0], "1" * 64, self.turn)
+        with patch.object(wake.threads, "recovery_started_turn", return_value=False):
+            confirmed = wake.confirm_recovery(*keys[0])
+        wake.begin_recovery(*keys[1], "2" * 64)
+        wake.finish_recovery(*keys[1], "cancelled")
+        wake.begin_recovery(*keys[2], "2" * 64)
+        wake.finish_recovery(*keys[2], "accepted")
+        before = inbox._path().read_bytes()
+        self.now += 600
+        with patch.object(wake.threads, "_server", side_effect=AssertionError):
+            rows = self.cli(self.root, "recovery-history")
+        self.assertEqual([r["state"] for r in rows], ["expired", "cancelled", "confirmed"])
+        self.assertEqual(rows[-1], {k: v for k, v in confirmed.items() if k != "digest"})
+        self.assertEqual(inbox._path().read_bytes(), before)
+
+    def test_recovery_views_share_one_expiry_cutoff(self):
+        digest = "a" * 64
+        saved = wake.begin_recovery(*self.key, digest)
+        wake.time.time.side_effect = [self.now + 599, self.now + 600]
+        active, latest, rows = wake.recovery_views(self.root, {self.child: digest}, include_history=True)
+        self.assertEqual(active[self.child], saved)
+        self.assertEqual(latest, saved)
+        self.assertEqual(rows[0]["state"], "sending")
+        self.assertEqual(wake.recovery_history(self.root)[0]["state"], "expired")
+
     def test_recovery_concurrent_reservation_one_winner_and_no_automatic_retry(self):
         digest = "1" * 64
         barrier = Barrier(5)

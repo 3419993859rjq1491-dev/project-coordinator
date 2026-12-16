@@ -308,6 +308,22 @@ class PanelRecovery(unittest.TestCase):
         with self.assertRaises(inbox.Conflict):
             wake.confirm_recovery(self.root, self.child, original)
 
+    def test_receipt_history_stays_separate_from_active_group_and_past_projects(self):
+        self.assertEqual(overview.snapshot(self.root)["recoveryHistory"], [])
+        digest = self.recovery_path().split("/")[-1]
+        active = wake.begin_recovery(self.root, self.child, uid(), digest)
+        for i in range(21):
+            latest = wake.begin_recovery(self.root, self.child, uid(), f"{i:064x}")
+        wake.begin_recovery(self.past, self.child, uid(), digest)
+        data = overview.snapshot(self.root)
+        history = data["recoveryHistory"]
+        self.assertEqual(len(history), 20)
+        self.assertEqual(history[0], {k: v for k, v in latest.items() if k != "digest"})
+        self.assertNotIn(active["id"], [r["id"] for r in history])
+        self.assertEqual(data["lastRecoveryReceipt"], latest)
+        self.assertEqual(data["recoveryReceipts"], {self.child: active})
+        self.assertEqual(overview.snapshot(self.root, self.past)["recoveryHistory"], [])
+
     @patch.object(overview, "idle_status")
     def test_idle_receipt_matches_the_last_check_and_actual_app_opening(self, idle):
         path = self.recovery_path()

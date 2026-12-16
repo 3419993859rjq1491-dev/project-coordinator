@@ -89,6 +89,14 @@ main:not(:has(#tasks[aria-pressed=true])) #taskTools{display:none}
 #recoveryList button{margin:4px 0}
 #recoveryList .row{flex-wrap:wrap;justify-content:space-between}
 #recoveryList .person{font-weight:600;color:var(--blue);overflow-wrap:anywhere}
+#recoveryHistory{margin:10px 0}
+#recoveryHistory summary{cursor:pointer;font-weight:600;padding:4px 0}
+#recoveryHistory article{padding:8px 0;border-bottom:1px solid var(--line)}
+#recoveryHistory strong{color:var(--fg);font-size:13px}
+#recoveryHistory .row{justify-content:space-between;gap:4px}
+#recoveryHistory code{font:11.5px/1.5 Consolas,monospace;user-select:all}
+#recoveryHistory .icon{width:26px;height:26px}
+#recoveryHistory .verified{color:var(--green)}
 #teamBoard h2{margin:0 0 5px;font-weight:600}
 .team-item{padding:9px 0;border-bottom:1px solid var(--line);font-size:13px}
 .team-item .row{align-items:baseline;justify-content:space-between}
@@ -409,6 +417,20 @@ function gitLine(git,interactive=false){
   if(interactive)line.append(icon('next'));
   return line;
 }
+function copyCode(code,label,result,copyLabel){
+  const copy=button('icon','',async()=>{
+    try{
+      await navigator.clipboard.writeText(code.textContent);
+      result.textContent=label+'已复制';
+    }catch{
+      if(!code.isConnected)return;
+      window.getSelection().selectAllChildren(code);
+      result.textContent='已选中'+label+'，请按 Ctrl+C 复制';
+    }
+  });
+  copy.setAttribute('aria-label',copyLabel);copy.title=copyLabel;copy.append(icon('copy'));
+  return copy;
+}
 function showGit(git){
   const dlg=elem('dialog','git-dialog'),heading=elem('div','row');
   dlg.setAttribute('aria-label','Git 快照');
@@ -428,18 +450,7 @@ function showGit(git){
   function field(label,value,copyLabel){
     const row=elem('div','row'),code=elem('code','',value||'未记录');
     row.append(elem('h2','',label));
-    if(value&&copyLabel){
-      const copy=button('icon','',async()=>{
-        try{
-          await navigator.clipboard.writeText(value);
-          result.textContent=label+'已复制';
-        }catch{
-          window.getSelection().selectAllChildren(code);
-          result.textContent='已选中'+label+'，请按 Ctrl+C 复制';
-        }
-      });
-      copy.setAttribute('aria-label',copyLabel);copy.title=copyLabel;copy.append(icon('copy'));row.append(copy);
-    }
+    if(value&&copyLabel)row.append(copyCode(code,label,result,copyLabel));
     dlg.append(row,code);
   }
   field('仓库',git.repo);
@@ -526,6 +537,7 @@ function tasks(view){
     if(!data.historical){
       wakeTest(view);
       recoveryList(view);
+      recoveryHistory(view);
     }
     teamBoard(view);
   }
@@ -873,6 +885,33 @@ function recoveryStatus(receipt){
   const status=elem('p','sub',recoveryHint(receipt)+' · '+when(receipt.confirmed||receipt.created));
   status.setAttribute('role','status');
   return status;
+}
+function recoveryHistory(view){
+  const records=data.recoveryHistory;
+  if(data.historical||data.root!==data.active||!Array.isArray(records)||!records.length)return;
+  const box=elem('details','sub'),key='recoveryHistory';
+  box.id=key;
+  box.open=folded.has(key);
+  box.ontoggle=()=>{if(box.isConnected)box.open?folded.add(key):folded.delete(key)};
+  box.append(elem('summary','','核查历史 · 最近 '+records.length+' 条'));
+  const names=new Map(data.threads.map(t=>[t.id,t.title]));
+  const time=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',
+    minute:'2-digit',second:'2-digit',hour12:false});
+  const labels={sending:'已登记，发送结果待核对',accepted:'桌面端已接收',unknown:'发送结果未知',
+    cancelled:'已取消，未发送',expired:'确认超时'};
+  for(const r of records){
+    const card=elem('article'),line=elem('div','row'),code=elem('code','',r.id);
+    const name=names.get(r.threadId)||'未关联的子任务';
+    const confirmed=r.state==='confirmed';
+    const result=elem('p');
+    result.setAttribute('role','status');
+    line.append(code,copyCode(code,'核查编号',result,'复制核查编号'));
+    card.append(elem('strong','',name),elem('p','',(r.idleTurn?'空闲后核查':'即时核查')+' · '+time.format(r.created*1000)),
+      elem('p',confirmed?'verified':'',confirmed?recoveryHint(r):labels[r.state]||'发送结果未知'),
+      line,result);
+    box.append(card);
+  }
+  view.append(box);
 }
 function canRecheck(receipt){
   return !receipt||receipt.state==='cancelled'||receipt.state==='expired';

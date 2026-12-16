@@ -127,14 +127,14 @@ def snapshot(root, selected=None, *, include_catalog=False):
             pending[tid] = pending.get(tid, 0) + 1
     # Compute before applying per-turn display labels (e.g. accepted).
     followups, checks, problem = [], {}, ""
-    receipts, last_receipt = {}, None
+    receipts, last_receipt, receipt_history = {}, None, []
     if not historical and unavailable:
         problem = "无法读取" + "、".join(unavailable) + "，暂时无法核对待恢复任务。"
     elif not historical:
         try:
             followups = recovery.current(root, threads, requests, board, git)
             checks = _recovery_checks(root, threads, followups)
-            receipts, last_receipt = wake.recovery_views(root, checks)
+            receipts, last_receipt, receipt_history = wake.recovery_views(root, checks, include_history=True)
         except _READ_ERRORS:
             checks = {}
             problem = "无法核对待恢复任务，请在主对话中检查巡检记录和通知回执。"
@@ -179,6 +179,7 @@ def snapshot(root, selected=None, *, include_catalog=False):
             "changeToken": None if historical else _change_token(root, version, status_note),
             "recovery": followups, "recoveryChecks": checks, "recoveryProblem": problem,
             "recoveryReceipts": receipts, "lastRecoveryReceipt": last_receipt,
+            "recoveryHistory": receipt_history,
             "probe": None if historical else wake.probe(root),
             "idleWake": not historical, "probeTrace": not historical,
             "focus": context.get("focus", ""), "notes": context.get("notes", []),

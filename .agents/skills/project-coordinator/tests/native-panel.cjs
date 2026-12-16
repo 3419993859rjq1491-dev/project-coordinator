@@ -153,8 +153,8 @@ function startServer(){
 
 // Use the coordinator's read-only CLI as the reference, independently of
 // the panel's RPC data. Never invoke Git on a path from a saved snapshot.
-function listRecords(script,...args){
-  const out=execFileSync('python',['-B','-X','utf8','../scripts/'+script,'list',...args],
+function readRecords(script,...args){
+  const out=execFileSync('python',['-B','-X','utf8','../scripts/'+script,...args],
     {cwd:__dirname,encoding:'utf8',windowsHide:true});
   return JSON.parse(out);
 }
@@ -194,8 +194,8 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(wake.threads, "_server")
 }
 
 async function checkLivePanel(ui){
-  const tasks=listRecords('workspaces.py').filter(t=>t.child&&t.checked);
-  const jobs=listRecords('team.py');
+  const tasks=readRecords('workspaces.py','list').filter(t=>t.child&&t.checked);
+  const jobs=readRecords('team.py','list');
   assert.ok(tasks.length||jobs.length,'No checked worktree or team task in this thread');
   const items=ui.locator('#teamBoard .team-item');
   if(jobs.length){
@@ -211,7 +211,19 @@ async function checkLivePanel(ui){
       }
     }
   }
-  const requests=listRecords('inbox.py','--all');
+  const requests=readRecords('inbox.py','list','--all');
+  const notices=readRecords('wake.py','recovery-history');
+  if(notices.length){
+    const history=ui.locator('#recoveryHistory');
+    await history.locator('summary').click();
+    assert.deepEqual(await history.locator('code').allTextContents(),notices.map(r=>r.id));
+    for(const [i,notice] of notices.entries()){
+      const row=await history.locator('article').nth(i).innerText();
+      assert.ok(row.includes(notice.idleTurn?'空闲后核查':'即时核查'));
+      assert.equal(row.includes('总管已确认'),notice.state==='confirmed');
+      assert.equal(row.includes('已核对空闲后新轮次'),notice.newTurn===true);
+    }
+  }
   const dialog=ui.getByRole('dialog',{name:'Git 快照'});
   const states={ready:'无改动',dirty:'有改动',missing:'工作树缺失',mismatch:'记录不符',unknown:'状态未知'};
   const labels={queued:'待接收',received:'已接收',done:'已完成',blocked:'需跟进',cancelled:'已撤回'};
@@ -242,7 +254,7 @@ async function checkLivePanel(ui){
     }
     count+=expected.length;
   }
-  console.log('只读面板已核对 '+jobs.length+' 项团队任务、'+tasks.length+' 个工作树、'+count+' 条追加要求记录。');
+  console.log('只读面板已核对 '+jobs.length+' 项团队任务、'+tasks.length+' 个工作树、'+count+' 条追加要求、'+notices.length+' 条核查回执。');
 }
 
 // Only the parent handles MCP host traffic. The opaque-origin sandbox must
@@ -656,6 +668,8 @@ async function run(){
     if(!unbound)assert.equal(await page.evaluate(()=>document.activeElement.tagName),'INPUT');
     const probe=ui.getByRole('button',{name:'测试唤醒',exact:true});
     const recovery=ui.locator('#recoveryList');
+    const history=ui.locator('#recoveryHistory');
+    assert.equal(await history.count(),0);
     const notify=recovery.getByRole('button',{name:'通知总管核查',exact:true});
     assert.match(await recovery.innerText(),/待恢复/);
     const pausedCard=recovery.locator('article').filter({hasText:'暂停中的任务'});
@@ -1008,6 +1022,27 @@ async function run(){
       assert.equal(record.state,'accepted');
       assert.deepEqual(data.lastRecoveryReceipt,record);
       assert.ok(!('message' in record));
+      // All six attempts survive the remount, including cancelled ones. Reading
+      // or copying a past notice must not arm or retry any delivery.
+      const ids=updates('receipt/'+first).filter(r=>r.state==='sending').map(r=>r.id).reverse();
+      assert.deepEqual(data.recoveryHistory.map(r=>r.id),ids);
+      assert.ok(data.recoveryHistory.every(r=>!('digest' in r)&&!('message' in r)));
+      assert.equal(await history.getAttribute('open'),null);
+      await history.getByText('核查历史 · 最近 6 条').click();
+      assert.deepEqual(await history.locator('code').allTextContents(),ids);
+      assert.equal(await history.getByText('已取消，未发送').count(),5);
+      const top=history.locator('article').first();
+      assert.match(await top.innerText(),/首项[\s\S]*空闲后核查[\s\S]*桌面端已接收/);
+      assert.match(await history.locator('article').nth(2).innerText(),/即时核查/);
+      await history.evaluate(()=>{
+        Object.defineProperty(navigator,'clipboard',{value:undefined,configurable:true});
+      });
+      await top.getByRole('button',{name:'复制核查编号'}).click();
+      await top.getByText(/Ctrl\+C/).waitFor();
+      assert.equal(await top.evaluate(()=>window.getSelection().toString()),ids[0]);
+      await page.setViewportSize({width:220,height:360});
+      assert.ok(await history.evaluate(el=>el.scrollWidth<=el.clientWidth));
+      await page.setViewportSize({width:865,height:750});
       const recent=ui.getByRole('region',{name:'最近核查'});
       for(const [fields,hint] of [
         [{turnIssue:'read_error'},'总管已确认，读取轮次失败'],
@@ -1015,9 +1050,13 @@ async function run(){
         [{newTurn:true},'总管已确认，已核对空闲后新轮次']
       ]){
         const confirmed={...record,state:'confirmed',confirmed:record.created+1,newTurn:false,...fields};
-        receiptView={recoveryReceipts:{[first]:confirmed},lastRecoveryReceipt:confirmed};
+        receiptView={recoveryReceipts:{[first]:confirmed},lastRecoveryReceipt:confirmed,
+          recoveryHistory:[{...data.recoveryHistory[0],state:'confirmed',newTurn:false,...fields},
+            {...data.recoveryHistory[1],threadId:second}]};
         await click('刷新概览');
         await recovery.getByText(hint,{exact:false}).waitFor();
+        await top.getByText(hint).waitFor();
+        assert.equal(await history.locator('strong').last().textContent(),'次项');
         assert.equal(await recent.count(),0);
         assert.equal(await notify.count(),0);
       }
@@ -1026,6 +1065,13 @@ async function run(){
       await recent.getByText(/已核对空闲后新轮次/).waitFor();
       assert.match(await recent.innerText(),/首项/);
       assert.equal(await recovery.count(),0);
+      assert.ok(await top.isVisible());
+      await ui.locator('#project').selectOption(past);
+      await wait('历史项目 · 只读');
+      assert.equal(await history.count(),0);
+      await ui.locator('#project').selectOption(root);
+      await wait('首项');
+      assert.equal(await history.getAttribute('open'),null);
       receiptView={recoveryReceipts:{[first]:{...record,state:'expired'}}};
       await click('刷新概览');
       await recovery.getByText(/核查确认已超时/).waitFor();

@@ -14,6 +14,7 @@ import threads
 _WAIT = {"sending": 45, "sent": 90}
 _PROBE_TTL = 600
 _RECEIPT_TTL = 600
+_HISTORY_LIMIT = 20
 
 
 def _exists(db, table):
@@ -127,8 +128,6 @@ def views(root, child):
 
 
 def _receipt(row, now):
-    if row is None:
-        return None
     data = {k: row[k] for k in ("threadId", "id", "digest", "created", "state", "confirmed")}
     if row["idleTurn"]:
         data.update(idleTurn=row["idleTurn"], newTurn=bool(row["observed"]))
@@ -139,9 +138,9 @@ def _receipt(row, now):
     return data
 
 
-def _last_receipt(db, root, child=None, digest=None):
+def _receipts(db, root, child=None, digest=None, *, limit=_HISTORY_LIMIT, now=None):
     if not _exists(db, "recovery_notices"):
-        return None
+        return []
     query = "SELECT * FROM recovery_notices WHERE root=?"
     args = (root,)
     if child is not None:
@@ -150,7 +149,20 @@ def _last_receipt(db, root, child=None, digest=None):
     if digest is not None:
         query += " AND digest=?"
         args += (digest,)
-    return _receipt(db.execute(query + " ORDER BY rowid DESC LIMIT 1", args).fetchone(), int(time.time()))
+    rows = db.execute(query + " ORDER BY rowid DESC LIMIT ?", [*args, limit])
+    if now is None:
+        now = int(time.time())
+    return [_receipt(row, now) for row in rows]
+
+
+def _last_receipt(db, root, child=None, digest=None, *, now=None):
+    rows = _receipts(db, root, child, digest, limit=1, now=now)
+    return rows[0] if rows else None
+
+
+def _history(rows):
+    # Only current receipts participate in group matching and delivery.
+    return [{k: value for k, value in row.items() if k != "digest"} for row in rows]
 
 
 def recovery_status(root, child=None):
@@ -159,22 +171,30 @@ def recovery_status(root, child=None):
     return _read(_last_receipt, inbox._identifier(root), child)
 
 
-def recovery_views(root, checks):
-    """Read active notices and the latest result together, even after a card disappears."""
+def recovery_history(root, child=None):
+    if child is not None:
+        inbox._scope(root, child)
+    return _history(_read(_receipts, inbox._identifier(root), child) or [])
+
+
+def recovery_views(root, checks, *, include_history=False):
+    """Use one read snapshot and expiry cutoff for every view of a receipt."""
     def read(db):
-        latest = _last_receipt(db, root)
-        if not latest or not checks:
-            return {}, latest
+        now = int(time.time())
+        rows = _receipts(db, root, limit=_HISTORY_LIMIT if include_history else 1, now=now)
+        if not rows:
+            return {}, None, []
         # An extra item may open and close while the original group is pending.
         # Recover the last attempt for that exact set, not just the recipient.
         active = {}
         for child, digest in checks.items():
-            current = _last_receipt(db, root, child, digest)
+            current = _last_receipt(db, root, child, digest, now=now)
             if current:
                 active[child] = current
-        return active, latest
+        return active, rows[0], _history(rows) if include_history else []
     inbox._identifier(root)
-    return _read(read) or ({}, None)
+    views = _read(read) or ({}, None, [])
+    return views if include_history else views[:2]
 
 
 def begin_recovery(root, child, notice_id, digest, idle_turn=None):
@@ -441,6 +461,7 @@ def main(argv=None):
     commands.add_parser("idle", help="只读核对最新原生轮次，不发送测试")
     commands.add_parser("confirm", help="确认收到测试通知").add_argument("probe_id")
     commands.add_parser("recovery-status", help="只读查看最近一条核查回执").add_argument("child", nargs="?")
+    commands.add_parser("recovery-history", help="只读查看最近 20 条核查回执").add_argument("child", nargs="?")
     receipt = commands.add_parser("confirm-recovery", help="确认收到指定子任务的核查通知，不派工")
     receipt.add_argument("child")
     receipt.add_argument("notice_id")
@@ -451,6 +472,8 @@ def main(argv=None):
             result = threads.idle_status(root)
         elif args.action == "recovery-status":
             result = recovery_status(root, args.child)
+        elif args.action == "recovery-history":
+            result = recovery_history(root, args.child)
         elif args.action == "confirm-recovery":
             result = confirm_recovery(root, args.child, args.notice_id)
         else:
