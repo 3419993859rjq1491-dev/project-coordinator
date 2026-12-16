@@ -428,19 +428,40 @@ function gitLine(git,interactive=false){
   if(interactive)line.append(icon('next'));
   return line;
 }
-function copyCode(code,label,result,copyLabel){
+const receiptFields=new WeakMap();
+function copyCode(code,label,result,copyLabel,noticeId){
+  function selectForCopy(){
+    window.getSelection().selectAllChildren(code);
+    result.textContent='已选中'+label+'，请按 Ctrl+C 复制';
+  }
   const copy=button('icon','',async()=>{
     try{
       await navigator.clipboard.writeText(code.textContent);
       result.textContent=label+'已复制';
     }catch{
-      if(!code.isConnected)return;
-      window.getSelection().selectAllChildren(code);
-      result.textContent='已选中'+label+'，请按 Ctrl+C 复制';
+      if(code.isConnected)selectForCopy();
     }
   });
+  if(noticeId){
+    copy.id='receipt-copy-'+data.root+'-'+noticeId+'-'+label;
+    receiptFields.set(copy,{code,selectForCopy});
+  }
   copy.setAttribute('aria-label',copyLabel);copy.title=copyLabel;copy.append(icon('copy'));
   return copy;
+}
+function replaceOverview(view){
+  // A background refresh may arrive between selecting an ID and pressing Ctrl+C.
+  // Keep only the focused field's complete selection. Never replay a clipboard write.
+  const button=document.activeElement,field=receiptFields.get(button);
+  const selection=window.getSelection();
+  const keep=field&&document.hasFocus()&&selection?.anchorNode===field.code&&
+    selection.focusNode===field.code&&selection.toString()===field.code.textContent;
+  $('entries').replaceChildren(view);
+  if(!keep)return;
+  const next=$(button.id),match=receiptFields.get(next);
+  if(!match||match.code.textContent!==field.code.textContent||!next.getClientRects().length)return;
+  next.focus({preventScroll:true});
+  match.selectForCopy();
 }
 function showGit(git){
   const dlg=elem('dialog','git-dialog'),heading=elem('div','row');
@@ -931,7 +952,7 @@ function turnDetails(receipt,gap,result){
     heading.append(time);
     const row=elem('div','row'),code=elem('code','',id);
     const field=turn+'编号';
-    row.append(code,copyCode(code,field,result,'复制'+field));
+    row.append(code,copyCode(code,field,result,'复制'+field,receipt.id));
     details.append(heading,row);
   }
   return details;
@@ -952,7 +973,7 @@ function recoveryHistory(view){
     const confirmed=r.state==='confirmed';
     const result=elem('p');
     result.setAttribute('role','status');
-    line.append(code,copyCode(code,'核查编号',result,'复制核查编号'));
+    line.append(code,copyCode(code,'核查编号',result,'复制核查编号',r.id));
     card.append(elem('strong','',name),elem('p','',(r.idleTurn?'空闲后核查':'即时核查')+' · '+time.format(r.created*1000)),
       elem('p',confirmed?'verified':'',confirmed?recoveryHint(r):labels[r.state]||'发送结果未知'),
       line);
@@ -1635,7 +1656,7 @@ function render(entering=false){
     const view=document.createDocumentFragment();
     projectBanner(view);
     if(tab==='context')context(view);else{tasks(view);if(!data.historical)suggestions(view)}
-    $('entries').replaceChildren(view);
+    replaceOverview(view);
   }
 }
 // The lightweight read never replaces the normal refresh timer. Older

@@ -708,6 +708,8 @@ async function run(){
       }
       const result=await server.call('tools/call',params);
       if(probeView&&params.arguments.path==='data?project='+root)result._meta.panel.body.probe=probeView;
+      if(receiptView?.changeToken&&params.arguments.path==='changes')
+        result._meta.panel.body.changeToken=receiptView.changeToken;
       if(receiptView&&params.arguments.path==='data?project='+root)
         Object.assign(result._meta.panel.body,receiptView);
       if(holdHistory&&params.arguments.path==='data?project='+past){
@@ -1139,6 +1141,22 @@ async function run(){
       await top.getByRole('button',{name:'复制核查编号'}).click();
       await top.getByText(/Ctrl\+C/).waitFor();
       assert.equal(await top.evaluate(()=>window.getSelection().toString()),ids[0]);
+      // Simulate the normal background change check without clicking Refresh,
+      // which would itself clear the selection and move keyboard focus.
+      async function syncHistory(fields={}){
+        const changeToken=randomUUID();
+        receiptView={...receiptView,...fields,changeToken,progress:{...data.progress,message:changeToken}};
+        await ui.locator('#progressText').filter({hasText:changeToken}).waitFor();
+      }
+      await syncHistory({recoveryHistory:[...data.recoveryHistory].reverse()});
+      const moved=history.locator('article').last();
+      await moved.getByText(/Ctrl\+C/).waitFor();
+      assert.equal(await moved.evaluate(()=>window.getSelection().toString()),ids[0]);
+      assert.ok(await moved.getByRole('button',{name:'复制核查编号'}).evaluate(el=>document.activeElement===el));
+      await moved.evaluate(()=>window.getSelection().removeAllRanges());
+      await syncHistory({recoveryHistory:data.recoveryHistory});
+      assert.equal(await history.getByText(/Ctrl\+C/).count(),0);
+      assert.equal(await history.evaluate(()=>window.getSelection().toString()),'');
       await page.setViewportSize({width:220,height:360});
       assert.ok(await history.evaluate(el=>el.scrollWidth<=el.clientWidth));
       await page.setViewportSize({width:865,height:750});
@@ -1177,9 +1195,16 @@ async function run(){
       assert.ok(await history.evaluate(el=>el.scrollWidth<=el.clientWidth));
       for(const [name,id] of [['上一轮',detail.idleTurn],['新一轮',detail.turnEvidence.turnId]]){
         await top.getByRole('button',{name:'复制'+name+'编号'}).click();
+        await syncHistory();
         await top.getByText('已选中'+name+'编号',{exact:false}).waitFor();
         assert.equal(await top.evaluate(()=>window.getSelection().toString()),id);
       }
+      // The second card shares the old turn ID. Neither a different field value
+      // nor a different receipt should inherit the selection.
+      const changed={...detail,turnEvidence:{...detail.turnEvidence,turnId:randomUUID()}};
+      await syncHistory({recoveryHistory:[changed,sameSecond]});
+      assert.equal(await history.getByText(/Ctrl\+C/).count(),0);
+      assert.equal(await history.evaluate(()=>window.getSelection().toString()),'');
       await page.setViewportSize({width:865,height:750});
       Object.assign(receiptView,{recovery:[],recoveryChecks:{},recoveryReceipts:{}});
       await click('刷新概览');
